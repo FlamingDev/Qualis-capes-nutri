@@ -350,6 +350,39 @@ def read_jif_xlsx(filepath: str, scopus_catalog: dict) -> list[dict]:
             "citescore_category": None,
         })
 
+    # Se a exportação do JCR trouxe o valor do JIF mas não incluiu as colunas
+    # 'JIF Percentile' nem 'JIF Rank' (ex.: layout padrão que traz JCI Percentile),
+    # calcula o JIF Percentile oficial da Clarivate dentro de cada Category completa:
+    #   Rank R em competição padrão (1, 2, 2, 4) e Percentil = round(((N - R + 0.5) / N) * 100, 1)
+    if idx_jif_pct is None and idx_jif_rank is None and idx_jif is not None and idx_cat is not None:
+        by_cat: dict[str, list[dict]] = {}
+        for rec in records:
+            if rec["jif"] is not None and rec["jif_category"]:
+                by_cat.setdefault(rec["jif_category"], []).append(rec)
+
+        for cat_name, cat_recs in by_cat.items():
+            # Deduplica por periódico dentro da mesma categoria para não inflar N
+            unique_vals: list[tuple[str, float]] = []
+            seen_keys: set[str] = set()
+            for rec in cat_recs:
+                key = rec["issn"] or rec["eissn"] or rec["title"]
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    unique_vals.append((key, rec["jif"]))
+
+            total_n = len(unique_vals)
+            if total_n == 0:
+                continue
+
+            sorted_vals = sorted((val for _, val in unique_vals), reverse=True)
+            val_to_rank: dict[float, int] = {}
+            for pos, val in enumerate(sorted_vals, start=1):
+                val_to_rank.setdefault(val, pos)
+
+            for rec in cat_recs:
+                rank_r = val_to_rank[rec["jif"]]
+                rec["jif_percentile"] = round(((total_n - rank_r + 0.5) / total_n) * 100.0, 1)
+
     logger.info(f"  {os.path.basename(filepath)}: {len(records)} registros JIF carregados.")
     return records
 
