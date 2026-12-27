@@ -1,607 +1,611 @@
+import glob
+import json
+import logging
 import os
 import re
-import json
-import glob
-import logging
-import pandas as pd
+import unicodedata
+import warnings
+from datetime import datetime
+
+import openpyxl
+
+warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    format="%(asctime)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
 
-def process_jcr_csv(filepath):
-    """
-    Processa um arquivo CSV do JCR (Web of Science) usando csv.reader nativo.
-    pd.read_csv tem bug de quoting com a primeira linha de metadados destes CSVs.
-    Retorna:
-      - issns: set de ISSNs encontrados
-      - values: dict {issn: jcr_value}
-      - is_nursing: bool indicando se a categoria é NURSING
-    """
-    import csv
-    
-    with open(filepath, 'r', encoding='utf-8-sig') as f:
-        reader = csv.reader(f)
-        
-        # Pular linha 0 (metadata) e linha 1 (blank)
-        next(reader)
-        next(reader)
-        
-        # Linha 2 = cabeçalho
-        raw_headers = next(reader)
-        headers = []
-        for h in raw_headers:
-            h_clean = h.strip().upper()
-            # Evitar colunas duplicadas (trailing comma pode criar coluna extra vazia)
-            if h_clean and h_clean not in headers:
-                headers.append(h_clean)
-            elif h_clean:
-                headers.append(h_clean + '_2')
-        
-        # Detectar índices das colunas por nome
-        issn_idx = None
-        eissn_idx = None
-        jif_idx = None
-        category_idx = None
-        title_idx = None
-        
-        for idx, h in enumerate(headers):
-            if h == 'ISSN':
-                issn_idx = idx
-            elif h == 'EISSN':
-                eissn_idx = idx
-            elif 'JIF' in h and 'RANK' not in h:
-                jif_idx = idx
-            elif h == 'CATEGORY':
-                category_idx = idx
-            elif h == 'TITLE':
-                title_idx = idx
-        
-        if issn_idx is None or jif_idx is None:
-            logger.warning(f"{os.path.basename(filepath)}: colunas ISSN ou JIF nao encontradas.")
-            logger.warning(f"         Headers: {headers}")
-            return {'issns': set(), 'values': {}, 'is_nursing': False}
-        
-        issns = set()
-        values = {}
-        eissn_map = {}
-        titles = {}
-        is_nursing = False
-        
-        for row in reader:
-            if len(row) < max(issn_idx, jif_idx) + 1:
-                continue
-            
-            raw_issn = row[issn_idx] if len(row) > issn_idx else None
-            raw_eissn = row[eissn_idx] if eissn_idx is not None and len(row) > eissn_idx else None
-            raw_jif = row[jif_idx] if len(row) > jif_idx else None
-            raw_title = row[title_idx] if title_idx is not None and len(row) > title_idx else None
-            
-            # Detectar nursing pelo conteúdo da coluna Category
-            if category_idx is not None and len(row) > category_idx:
-                cat = row[category_idx].strip().upper()
-                if 'NURSING' in cat:
-                    is_nursing = True
-            
-            jcr_val = parse_float(raw_jif)
-            title_val = raw_title.strip() if raw_title else None
-            
-            issn_norm = normalize_issn(raw_issn)
-            eissn_norm = normalize_issn(raw_eissn)
-            
-            for target in [issn_norm, eissn_norm]:
-                if target:
-                    issns.add(target)
-                    if jcr_val is not None:
-                        if target not in values or jcr_val > values[target]:
-                            values[target] = jcr_val
-                    if title_val and target not in titles:
-                        titles[target] = title_val
-            
-            if issn_norm and eissn_norm and issn_norm != eissn_norm:
-                eissn_map[issn_norm] = eissn_norm
-                eissn_map[eissn_norm] = issn_norm
-        
-        return {'issns': issns, 'values': values, 'is_nursing': is_nursing, 'eissn_map': eissn_map, 'titles': titles}
-
-def process_cuiden_csv(filepath):
-    """
-    Processa o arquivo CSV do CUIDEN.
-    Retorna:
-      - cuiden_data: dict {issn: {"ric": float, "title": str}}
-    """
-    import csv
-    cuiden_data = {}
-    if not os.path.exists(filepath):
-        logger.warning(f"{os.path.basename(filepath)} nao encontrado.")
-        return cuiden_data
-        
-    with open(filepath, 'r', encoding='utf-8') as f:
-        reader = csv.reader(f)
-        try:
-            # Cabecalho
-            headers = next(reader)
-        except StopIteration:
-            return cuiden_data
-            
-        # Detectar indices
-        issn_idx = None
-        ric_idx = None
-        revista_idx = None
-        
-        for idx, h in enumerate(headers):
-            h_clean = h.strip().upper()
-            if h_clean == 'ISSN':
-                issn_idx = idx
-            elif h_clean == 'RIC' or h_clean == 'RIC ESTIMADO' or h_clean == 'RIC_ESTIMADO':
-                ric_idx = idx
-            elif h_clean == 'REVISTA' or h_clean == 'TITLE':
-                revista_idx = idx
-                
-        if issn_idx is None or ric_idx is None:
-            # fallback
-            issn_idx = 5
-            ric_idx = 8
-            revista_idx = 7
-            
-        for row in reader:
-            if not row or len(row) <= max(issn_idx, ric_idx):
-                continue
-            raw_issn = row[issn_idx]
-            raw_ric = row[ric_idx]
-            raw_title = row[revista_idx] if len(row) > revista_idx else "Periódico CUIDEN"
-            
-            issn_norm = normalize_issn(raw_issn)
-            if issn_norm:
-                ric_val = parse_float(raw_ric)
-                if ric_val is not None:
-                    cuiden_data[issn_norm] = {
-                        "ric": ric_val,
-                        "title": raw_title.strip()
-                    }
-    return cuiden_data
-
-# Caminhos dos arquivos
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
-CLASSIFICACAO_PATH = os.path.join(DATA_DIR, "classificacao.xlsx")
-SCOPUS_PATH = os.path.join(DATA_DIR, "journals_scopus.xlsx")
-CUIDEN_PATH = os.path.join(DATA_DIR, "cuiden_citacion_2022.csv")
+SCOPUS_CATALOG_PATH = os.path.join(DATA_DIR, "journals_scopus.xlsx")
 OUTPUT_PATH = os.path.join(DATA_DIR, "journals.json")
 
-# Auto-detectar todos os CSVs JCR (nursing + outras categorias de saúde)
-# set() remove duplicatas (glob case-insensitive no Windows)
-JCR_FILES = sorted(set(
-    glob.glob(os.path.join(DATA_DIR, "jcr_*.csv")) + 
-    glob.glob(os.path.join(DATA_DIR, "JCR_*.csv"))
-))
 
-def normalize_issn(issn):
+def normalize_issn(raw_issn) -> str | None:
+    """Valida (módulo 11) e formata ISSN para XXXX-XXXX.
+
+    Recupera zeros à esquerda eventualmente removidos pelo Excel quando o
+    dígito verificador confirma a validade matemática do ISSN.
     """
-    Normaliza o ISSN para o formato XXXX-XXXX.
-    """
-    if pd.isna(issn):
+    if raw_issn is None:
         return None
-    val = str(issn).strip().upper()
-    val = re.sub(r'[^0-9X]', '', val)
-    if len(val) != 8:
+    val = str(raw_issn).strip().upper()
+    if not val or val in {"NAN", "NONE", "N/A", "NULL", "-"}:
         return None
-        
+    if val.endswith(".0"):
+        val = val[:-2]
+    val = re.sub(r"[^0-9X]", "", val)
+    if not val:
+        return None
+    if 5 <= len(val) < 8:
+        val = val.zfill(8)
+    if len(val) != 8 or not val[:7].isdigit():
+        return None
+
     weights = [8, 7, 6, 5, 4, 3, 2]
     total = sum(int(val[i]) * weights[i] for i in range(7))
-    rem = total % 11
-    check_digit = 11 - rem
-    
+    check_digit = 11 - (total % 11)
     if check_digit == 10:
         expected = "X"
     elif check_digit == 11:
         expected = "0"
     else:
         expected = str(check_digit)
-        
+
     if val[7] != expected:
         return None
-        
     return f"{val[:4]}-{val[4:]}"
 
-def parse_float(val):
-    """
-    Converte um valor para float de forma segura.
-    """
-    if pd.isna(val):
+
+def parse_float(val) -> float | None:
+    """Converte número textual (com ponto ou vírgula) em float."""
+    if val is None:
         return None
+    s = str(val).strip()
+    if not s or s.upper() in {"N/A", "NAN", "NONE", "NULL", "-", "<0.1"}:
+        if s.strip() == "<0.1":
+            return 0.05
+        return None
+    s = s.replace(",", ".")
     try:
-        # Se for string, substitui vírgula por ponto
-        s = str(val).strip().replace(',', '.')
-        if s.upper() in ['N/A', 'N/A ', '', 'NONE', 'NULL']:
-            return None
         return float(s)
     except ValueError:
         return None
 
-def compile_database():
-    logger.info("Iniciando compilação do banco de dados de periódicos...")
-    
-    # Conjuntos temporários em memória para identificar periódicos de Enfermagem e Medline
-    jcr_nursing_issns = set()
-    scopus_nursing_issns = set()
-    medline_issns = set()
-    
-    jcr_values = {}
-    jcr_all_issns = set()  # Todos os ISSNs JCR (nursing + outras categorias)
-    global_eissn_map = {}
-    jcr_titles = {}  # Títulos extraídos do JCR
-    
-    # Carregar dados do CUIDEN
-    cuiden_data = process_cuiden_csv(CUIDEN_PATH)
-    logger.info(f"CUIDEN carregado em memória: {len(cuiden_data)} periódicos.")
 
-    # Carregar listas de ISSNs BDENF e RevEnf (geradas por fetch_bdenf_revenf.py)
-    bdenf_issns = set()
-    revenf_issns = set()
-    BDENF_LIST_PATH = os.path.join(DATA_DIR, "bdenf_issns.json")
-    REVENF_LIST_PATH = os.path.join(DATA_DIR, "revenf_issns.json")
-    if os.path.exists(BDENF_LIST_PATH):
-        try:
-            with open(BDENF_LIST_PATH, "r", encoding="utf-8") as f:
-                bdenf_issns = set(json.load(f))
-            logger.info(f"BDENF carregado: {len(bdenf_issns)} ISSNs.")
-        except Exception as e:
-            logger.warning(f"Erro ao carregar bdenf_issns.json: {e}")
-    else:
-        logger.info("bdenf_issns.json nao encontrado. Execute: python data/fetch_bdenf_revenf.py")
-    if os.path.exists(REVENF_LIST_PATH):
-        try:
-            with open(REVENF_LIST_PATH, "r", encoding="utf-8") as f:
-                revenf_issns = set(json.load(f))
-            logger.info(f"RevEnf carregado: {len(revenf_issns)} ISSNs.")
-        except Exception as e:
-            logger.warning(f"Erro ao carregar revenf_issns.json: {e}")
-    else:
-        logger.info("revenf_issns.json nao encontrado. Execute: python data/fetch_bdenf_revenf.py")
-    
-    # --- 1. PROCESSAR TODOS OS CSVs JCR (AUTO-DETECÇÃO) ---
-    if JCR_FILES:
-        logger.info(f"\n>>> Processando {len(JCR_FILES)} arquivo(s) JCR encontrado(s)...")
-    else:
-        logger.warning("Nenhum arquivo JCR encontrado em data/ (padrao: jcr_*.csv, JCR_*.csv)")
-    
-    for jcr_file in JCR_FILES:
-        basename = os.path.basename(jcr_file)
-        logger.info(f"  Lendo {basename}...")
-        try:
-            result = process_jcr_csv(jcr_file)
-            issn_count = len(result['issns'])
-            val_count = sum(1 for v in result['values'].values() if v is not None)
-            
-            # Atualizar valores JCR globais (manter maior valor por ISSN)
-            for issn, val in result['values'].items():
-                if val is not None:
-                    if issn not in jcr_values or val > jcr_values[issn]:
-                        jcr_values[issn] = val
-            
-            # Armazenar títulos do JCR
-            for issn, title in result.get('titles', {}).items():
-                if issn not in jcr_titles:
-                    jcr_titles[issn] = title
-            
-            # Adicionar e-issn mapping
-            global_eissn_map.update(result.get('eissn_map', {}))
-            
-            # Nursing → conjunto especial para classificação de área
-            if result['is_nursing']:
-                jcr_nursing_issns.update(result['issns'])
-                logger.info(f"    → {issn_count} ISSNs (NURSING) | {val_count} com JIF")
+def normalize_title_key(title: str) -> str:
+    """Chave canônica de título para matching contra o catálogo Scopus."""
+    if not title:
+        return ""
+    t = unicodedata.normalize("NFKD", str(title)).encode("ascii", "ignore").decode("ascii")
+    t = t.lower().replace("&", " and ")
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def parse_highest_percentile_cell(raw_val) -> tuple[float | None, str | None]:
+    """Extrai (percentil, categoria) da célula 'Highest percentile' da Scopus.
+
+    Exemplo de formato multilinhas da Scopus:
+        '96.0%\\n5/147\\nNutrition and Dietetics'
+    """
+    if raw_val is None:
+        return None, None
+    text = str(raw_val).strip()
+    if not text or text.upper() in {"NAN", "NONE", "N/A", "-"}:
+        return None, None
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None, None
+
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*%?", lines[0])
+    percentile = parse_float(m.group(1)) if m else None
+    category = lines[2] if len(lines) >= 3 else None
+    return percentile, category
+
+
+def compute_jif_percentile_from_rank(raw_rank) -> float | None:
+    """Calcula percentil oficial Clarivate ((N - R + 0.5) / N * 100) a partir de 'R/N'."""
+    if raw_rank is None:
+        return None
+    m = re.search(r"(\d+)\s*/\s*(\d+)", str(raw_rank))
+    if not m:
+        return None
+    rank, total = int(m.group(1)), int(m.group(2))
+    if total <= 0 or rank <= 0 or rank > total:
+        return None
+    return round(((total - rank + 0.5) / total) * 100.0, 1)
+
+
+def choose_preferred_title(current_title: str | None, new_title: str | None) -> str:
+    """Prefere títulos em Title Case (Scopus/CiteScore) em vez de CAIXA ALTA (JCR)."""
+    t1 = (current_title or "").strip()
+    t2 = (new_title or "").strip()
+    if not t1:
+        return t2
+    if not t2:
+        return t1
+    if t1.isupper() and not t2.isupper():
+        return t2
+    if t2.isupper() and not t1.isupper():
+        return t1
+    return t1 if len(t1) >= len(t2) else t2
+
+
+def load_scopus_catalog(filepath: str) -> dict:
+    """Carrega o catálogo journals_scopus.xlsx para recuperação de ISSN/eISSN."""
+    catalog = {
+        "by_exact_title": {},
+        "by_norm_title": {},
+        "by_issn": {},
+    }
+    if not os.path.exists(filepath):
+        logger.warning(f"Catálogo Scopus não encontrado em: {filepath}")
+        return catalog
+
+    logger.info(f"Carregando catálogo Scopus ({os.path.basename(filepath)})...")
+    wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+
+    def add_entry(title: str, issn: str | None, eissn: str | None, active: bool, publisher: str, primary: bool):
+        if not title or (not issn and not eissn):
+            return
+        entry = {
+            "title": title,
+            "issn": issn,
+            "eissn": eissn,
+            "active": active,
+            "publisher": (publisher or "").strip(),
+            "primary": primary,
+        }
+        exact_key = title.strip().lower()
+        norm_key = normalize_title_key(title)
+        catalog["by_exact_title"].setdefault(exact_key, []).append(entry)
+        if norm_key:
+            catalog["by_norm_title"].setdefault(norm_key, []).append(entry)
+
+        if primary:
+            for code in (issn, eissn):
+                if code:
+                    prev = catalog["by_issn"].get(code)
+                    if prev is None or (active and not prev["active"]):
+                        catalog["by_issn"][code] = entry
+
+    # 1. Aba principal Scopus Sources
+    sources_sheet = next((s for s in wb.sheetnames if s.lower().startswith("scopus sources")), None)
+    if sources_sheet:
+        ws = wb[sources_sheet]
+        rows = ws.iter_rows(values_only=True)
+        headers = [str(h).strip() if h is not None else "" for h in next(rows, [])]
+        col_map = {h.upper(): idx for idx, h in enumerate(headers) if h}
+
+        idx_title = col_map.get("SOURCE TITLE")
+        idx_issn = col_map.get("ISSN")
+        idx_eissn = col_map.get("EISSN")
+        idx_status = col_map.get("ACTIVE OR INACTIVE")
+        idx_pub = col_map.get("PUBLISHER")
+        rel_indices = [
+            idx for name, idx in col_map.items()
+            if "RELATED TITLE" in name
+        ]
+
+        count = 0
+        for row in rows:
+            if idx_title is None or len(row) <= idx_title:
+                continue
+            title = str(row[idx_title]).strip() if row[idx_title] is not None else ""
+            issn = normalize_issn(row[idx_issn]) if idx_issn is not None and len(row) > idx_issn else None
+            eissn = normalize_issn(row[idx_eissn]) if idx_eissn is not None and len(row) > idx_eissn else None
+            status = str(row[idx_status]).strip().upper() if idx_status is not None and len(row) > idx_status and row[idx_status] else ""
+            active = status == "ACTIVE"
+            pub = str(row[idx_pub]).strip() if idx_pub is not None and len(row) > idx_pub and row[idx_pub] else ""
+
+            if title and (issn or eissn):
+                add_entry(title, issn, eissn, active, pub, primary=True)
+                count += 1
+                for r_idx in rel_indices:
+                    if len(row) > r_idx and row[r_idx]:
+                        rel_title = str(row[r_idx]).strip()
+                        if rel_title:
+                            add_entry(rel_title, issn, eissn, active, pub, primary=False)
+        logger.info(f"  {sources_sheet}: {count} periódicos indexados no catálogo.")
+
+    # 2. Aba Accepted Titles (periódicos recém-aceitos na Scopus)
+    accepted_sheet = next((s for s in wb.sheetnames if s.lower().startswith("accepted titles")), None)
+    if accepted_sheet:
+        ws = wb[accepted_sheet]
+        acc_count = 0
+        for row in ws.iter_rows(values_only=True):
+            if not row or len(row) < 3:
+                continue
+            title = str(row[0]).strip() if row[0] is not None else ""
+            issn = normalize_issn(row[1]) if len(row) > 1 else None
+            eissn = normalize_issn(row[2]) if len(row) > 2 else None
+            pub = str(row[4]).strip() if len(row) > 4 and row[4] is not None else ""
+            if title and (issn or eissn):
+                add_entry(title, issn, eissn, True, pub, primary=True)
+                acc_count += 1
+        logger.info(f"  {accepted_sheet}: {acc_count} periódicos recém-aceitos indexados.")
+
+    wb.close()
+    return catalog
+
+
+def resolve_issn_from_catalog(title: str, publisher: str | None, catalog: dict) -> tuple[str | None, str | None]:
+    """Recupera (issn, eissn) no catálogo Scopus a partir do título (e editora para desempate)."""
+    if not title:
+        return None, None
+    candidates = catalog["by_exact_title"].get(title.strip().lower())
+    if not candidates:
+        candidates = catalog["by_norm_title"].get(normalize_title_key(title))
+    if not candidates:
+        return None, None
+
+    pub_tokens = set(normalize_title_key(publisher or "").split())
+
+    def score_candidate(c: dict) -> tuple:
+        c_pub_tokens = set(normalize_title_key(c["publisher"]).split())
+        pub_overlap = len(pub_tokens & c_pub_tokens) if pub_tokens and c_pub_tokens else 0
+        both_issns = 1 if (c["issn"] and c["eissn"]) else 0
+        return (
+            1 if c["primary"] else 0,
+            1 if c["active"] else 0,
+            pub_overlap,
+            both_issns,
+        )
+
+    best = max(candidates, key=score_candidate)
+    return best["issn"], best["eissn"]
+
+
+def read_jif_xlsx(filepath: str, scopus_catalog: dict) -> list[dict]:
+    """Lê planilha XLSX do JCR/JIF (ex.: jif_nutrition.xlsx)."""
+    wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    all_rows = list(ws.iter_rows(values_only=True))
+    wb.close()
+
+    header_row_idx = None
+    headers = []
+    for idx, row in enumerate(all_rows[:15]):
+        cleaned = [str(c).strip().upper() if c is not None else "" for c in row]
+        if "ISSN" in cleaned and any(h in cleaned for h in ("JOURNAL NAME", "TITLE")):
+            header_row_idx = idx
+            headers = cleaned
+            break
+
+    if header_row_idx is None:
+        logger.warning(f"{os.path.basename(filepath)}: cabeçalho JIF não encontrado.")
+        return []
+
+    def find_col(pred):
+        for i, h in enumerate(headers):
+            if pred(h):
+                return i
+        return None
+
+    idx_title = find_col(lambda h: h in {"JOURNAL NAME", "TITLE"})
+    idx_issn = find_col(lambda h: h == "ISSN")
+    idx_eissn = find_col(lambda h: h in {"EISSN", "E-ISSN"})
+    idx_cat = find_col(lambda h: h == "CATEGORY")
+    idx_jif_pct = find_col(lambda h: "JIF" in h and "PERCENTILE" in h)
+    idx_jif_rank = find_col(lambda h: "JIF" in h and "RANK" in h)
+    idx_jif = find_col(
+        lambda h: "JIF" in h
+        and "PERCENTILE" not in h
+        and "RANK" not in h
+        and "QUARTILE" not in h
+        and "WITHOUT" not in h
+    )
+
+    records = []
+    for row in all_rows[header_row_idx + 1:]:
+        if not row:
+            continue
+        title = str(row[idx_title]).strip() if idx_title is not None and len(row) > idx_title and row[idx_title] is not None else ""
+        issn = normalize_issn(row[idx_issn]) if idx_issn is not None and len(row) > idx_issn else None
+        eissn = normalize_issn(row[idx_eissn]) if idx_eissn is not None and len(row) > idx_eissn else None
+
+        if not issn and not eissn:
+            if title:
+                issn, eissn = resolve_issn_from_catalog(title, None, scopus_catalog)
+            if not issn and not eissn:
+                continue
+
+        # Se o JCR repetiu o mesmo código em ISSN e eISSN (ex.: periódicos 100% online),
+        # verifica no catálogo Scopus qual papel real esse ISSN ocupa.
+        if issn and eissn and issn == eissn:
+            cat_entry = scopus_catalog["by_issn"].get(issn)
+            if cat_entry:
+                issn, eissn = cat_entry["issn"], cat_entry["eissn"]
             else:
-                jcr_all_issns.update(result['issns'])
-                logger.info(f"    → {issn_count} ISSNs | {val_count} com JIF")
-        except Exception as e:
-            logger.error(f"    [ERRO] ao processar {basename}: {e}")
-    
-    logger.info(f"\nJCR consolidado: {len(jcr_nursing_issns)} ISSNs Nursing | {len(jcr_all_issns)} ISSNs outras categorias")
-    logger.info(f"  Valores JCR: {len(jcr_values)} ISSNs com JIF")
+                eissn = None
+        else:
+            # Complementa par ISSN/eISSN ausente quando o catálogo Scopus conhece o par
+            known_code = issn or eissn
+            cat_entry = scopus_catalog["by_issn"].get(known_code) if known_code else None
+            if cat_entry:
+                if not issn and cat_entry["issn"] and cat_entry["issn"] != eissn:
+                    issn = cat_entry["issn"]
+                if not eissn and cat_entry["eissn"] and cat_entry["eissn"] != issn:
+                    eissn = cat_entry["eissn"]
 
-    # --- 2. PROCESSAR JOURNALS_SCOPUS.XLSX SEGUNDO ---
-    scopus_titles = {}  # Títulos extraídos do Scopus
-    if os.path.exists(SCOPUS_PATH):
-        logger.info(f"Lendo {SCOPUS_PATH} (Scopus Sources)...")
-        try:
-            df_scopus = pd.read_excel(SCOPUS_PATH, sheet_name='Scopus Sources May 2026')
-            scopus_cols = df_scopus.columns.tolist()
-            nursing_col = scopus_cols[44] if len(scopus_cols) > 44 else None
-            
-            for idx, row in df_scopus.iterrows():
-                raw_issn = row.get('ISSN')
-                raw_eissn = row.get('EISSN')
-                issn = normalize_issn(raw_issn)
-                eissn = normalize_issn(raw_eissn)
-                
-                if issn and eissn and issn != eissn:
-                    global_eissn_map[issn] = eissn
-                    global_eissn_map[eissn] = issn
-                
-                medline_sourced = str(row.get('Medline-sourced Title? (See additional details under separate tab.)', '')).strip().upper()
-                is_medline = medline_sourced in ['YES', 'Y', 'MEDLINE']
-                
-                is_nursing_scopus = False
-                if nursing_col is not None and pd.notna(row.get(nursing_col)):
-                    is_nursing_scopus = True
-                
-                # Extrair título do Scopus
-                scopus_title = str(row.get('Source Title', '')).strip()
-                if scopus_title:
-                    for target_issn in [issn, eissn]:
-                        if target_issn and target_issn not in scopus_titles:
-                            scopus_titles[target_issn] = scopus_title
-                
-                for target_issn in [issn, eissn]:
-                    if target_issn:
-                        if is_nursing_scopus:
-                            scopus_nursing_issns.add(target_issn)
-                        if is_medline:
-                            medline_issns.add(target_issn)
-            logger.info(f"Scopus Nursing em memória: {len(scopus_nursing_issns)} ISSNs.")
-            logger.info(f"Medline indexados em memória: {len(medline_issns)} ISSNs.")
-            logger.info(f"Scopus títulos extraídos: {len(scopus_titles)}")
-        except Exception as e:
-            logger.error(f"Erro ao processar Scopus: {e}")
+        jif_val = parse_float(row[idx_jif]) if idx_jif is not None and len(row) > idx_jif else None
+        jif_pct = parse_float(row[idx_jif_pct]) if idx_jif_pct is not None and len(row) > idx_jif_pct else None
+        if jif_pct is None and idx_jif_rank is not None and len(row) > idx_jif_rank:
+            jif_pct = compute_jif_percentile_from_rank(row[idx_jif_rank])
 
-    # Dicionário final: { normalized_issn: { title, area, jcr, citeScore, indexers, metrics } }
-    journals = {}
-    
-    # --- 3. PROCESSAR CLASSIFICACAO.XLSX (SUCUPIRA) TERCEIRO ---
-    if os.path.exists(CLASSIFICACAO_PATH):
-        logger.info(f"Lendo {CLASSIFICACAO_PATH}...")
-        try:
-            df_class = pd.read_excel(CLASSIFICACAO_PATH)
-            logger.info(f"Processando {len(df_class)} registros do Sucupira...")
-            
-            for idx, row in df_class.iterrows():
-                raw_issn = row.get('ISSN')
-                issn = normalize_issn(raw_issn)
-                if not issn:
-                    continue
-                
-                title = str(row.get('Título', '')).strip()
-                area_aval = str(row.get('Área de Avaliação', '')).strip().upper()
-                
-                # Regra de Área (Enfermagem) — Cruzamento Ampliado:
-                # O periódico é Enfermagem se o Sucupira o lista em Enfermagem E
-                # há evidência externa confirmando (JCR Nursing, Scopus Nursing,
-                # CUIDEN, BDENF, RevEnf, ou palavras-chave no título).
-                # A planilha do Sucupira não tem "Área Mãe" — lista o periódico
-                # em todas as áreas onde pode ser avaliado, incluindo interdisciplinares.
-                is_nursing_candidate = "ENFERMAGEM" in area_aval
-                is_real_nursing = False
-                if is_nursing_candidate:
-                    is_real_nursing = (
-                        issn in jcr_nursing_issns or
-                        issn in scopus_nursing_issns or
-                        issn in cuiden_data or
-                        issn in bdenf_issns or
-                        issn in revenf_issns or
-                        any(k in title.upper() for k in ["ENFERM", "NURSIN", "CUIDADO", "ENFERMER"])
-                    )
-                
-                if issn not in journals:
-                    journals[issn] = {
-                        "title": title,
-                        "area": "Enfermagem" if is_real_nursing else "Outras Áreas",
-                        "jcr": jcr_values.get(issn),
-                        "citeScore": None,
-                        "indexers": ["MEDLINE"] if issn in medline_issns else [],
-                        "metrics": {
-                            "cuiden": cuiden_data[issn]["ric"] if issn in cuiden_data else None
-                        }
-                    }
-                    if issn in cuiden_data:
-                        journals[issn]["indexers"].append("RIC/CUIDEN")
-                    if issn in scopus_nursing_issns:
-                        journals[issn]["indexers"].append("SCOPUS")
-                else:
-                    # Se já existe, promove para Enfermagem se qualificando pelas regras
-                    if is_real_nursing:
-                        journals[issn]["area"] = "Enfermagem"
-                    # Se o título atual estiver vazio ou for genérico, atualiza
-                    if title and (not journals[issn]["title"] or len(title) > len(journals[issn]["title"])):
-                        journals[issn]["title"] = title
-                    # Atualiza indexador Medline
-                    if issn in medline_issns and "MEDLINE" not in journals[issn]["indexers"]:
-                        journals[issn]["indexers"].append("MEDLINE")
-                    # Atualiza indexador Scopus
-                    if issn in scopus_nursing_issns and "SCOPUS" not in journals[issn]["indexers"]:
-                        journals[issn]["indexers"].append("SCOPUS")
-                    # Atualiza CUIDEN se disponível
-                    if issn in cuiden_data:
-                        if "RIC/CUIDEN" not in journals[issn]["indexers"]:
-                            journals[issn]["indexers"].append("RIC/CUIDEN")
-                        journals[issn]["metrics"]["cuiden"] = cuiden_data[issn]["ric"]
-                    # Atualiza JCR se disponível
-                    if jcr_values.get(issn) is not None:
-                        journals[issn]["jcr"] = jcr_values.get(issn)
-            
-            logger.info(f"Sucupira processado: {len(journals)} periódicos identificados.")
-        except Exception as e:
-            logger.error(f"Erro ao processar classificacao.xlsx: {e}")
-    else:
-        logger.warning(f"AVISO: {CLASSIFICACAO_PATH} não encontrado. Ignorando mapeamento de áreas.")
+        category = str(row[idx_cat]).strip() if idx_cat is not None and len(row) > idx_cat and row[idx_cat] is not None else None
 
-    # --- 4. COMPLEMENTAR COM JCR E SCOPUS QUE PODEM NÃO ESTAR NO SUCUPIRA ---
-    # Nursing → Enfermagem
-    for issn in jcr_nursing_issns:
-        if issn not in journals:
-            # Fallback hierárquico: JCR title > Scopus title > Genérico
-            title = jcr_titles.get(issn) or scopus_titles.get(issn) or "Periódico do JCR (Enfermagem)"
-            journals[issn] = {
-                "title": title,
-                "area": "Enfermagem",
-                "jcr": jcr_values.get(issn),
-                "citeScore": None,
-                "indexers": ["MEDLINE"] if issn in medline_issns else [],
-                "metrics": {
-                    "cuiden": None
-                }
-            }
+        records.append({
+            "title": title,
+            "issn": issn,
+            "eissn": eissn,
+            "jif": jif_val,
+            "jif_percentile": jif_pct,
+            "jif_category": category,
+            "citescore": None,
+            "citescore_percentile": None,
+            "citescore_category": None,
+        })
 
-    # Outras categorias JCR → Outras Áreas
-    for issn in jcr_all_issns:
-        if issn not in journals:
-            # Fallback hierárquico: JCR title > Scopus title > Genérico
-            title = jcr_titles.get(issn) or scopus_titles.get(issn) or "Periódico do JCR"
-            journals[issn] = {
-                "title": title,
-                "area": "Outras Áreas",
-                "jcr": jcr_values.get(issn),
-                "citeScore": None,
-                "indexers": ["MEDLINE"] if issn in medline_issns else [],
-                "metrics": {
-                    "cuiden": None
-                }
-            }
+    logger.info(f"  {os.path.basename(filepath)}: {len(records)} registros JIF carregados.")
+    return records
 
-    for issn in scopus_nursing_issns:
-        if issn not in journals:
-            # Fallback hierárquico: Scopus title > JCR title > Genérico
-            title = scopus_titles.get(issn) or jcr_titles.get(issn) or "Periódico do Scopus (Enfermagem)"
-            journals[issn] = {
-                "title": title,
-                "area": "Enfermagem",
-                "jcr": jcr_values.get(issn),
-                "citeScore": None,
-                "indexers": ["SCOPUS", "MEDLINE"] if issn in medline_issns else ["SCOPUS"],
-                "metrics": {
-                    "cuiden": None
-                }
-            }
 
-    # CUIDEN → Enfermagem
-    for issn, info in cuiden_data.items():
-        if issn not in journals:
-            journals[issn] = {
-                "title": info["title"] or "Periódico CUIDEN",
-                "area": "Enfermagem",
-                "jcr": jcr_values.get(issn),
-                "citeScore": None,
-                "indexers": ["RIC/CUIDEN"],
-                "metrics": {
-                    "cuiden": info["ric"]
-                }
-            }
-            if issn in medline_issns and "MEDLINE" not in journals[issn]["indexers"]:
-                journals[issn]["indexers"].append("MEDLINE")
+def read_citescore_xlsx(filepath: str, scopus_catalog: dict, jif_title_map: dict) -> tuple[list[dict], list[str]]:
+    """Lê planilha XLSX de CiteScore (com ou sem coluna ISSN)."""
+    wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    all_rows = list(ws.iter_rows(values_only=True))
+    wb.close()
 
-    # --- 5. PROCESSAR CITESCORE (PLANILHA SEPARADA, SE DISPONÍVEL) ---
-    CITESCORE_PATH = os.path.join(DATA_DIR, "citescore.xlsx")
-    if os.path.exists(CITESCORE_PATH):
-        logger.info(f"Lendo {CITESCORE_PATH} (CiteScore Metrics)...")
-        try:
-            df_cs = pd.read_excel(CITESCORE_PATH)
-            logger.info(f"Processando {len(df_cs)} registros de CiteScore...")
-            
-            for idx, row in df_cs.iterrows():
-                raw_issn = row.get('ISSN') or row.get('Print ISSN')
-                raw_eissn = row.get('EISSN') or row.get('E-ISSN')
-                
-                issn = normalize_issn(raw_issn)
-                eissn = normalize_issn(raw_eissn)
-                
-                if issn and eissn and issn != eissn:
-                    global_eissn_map[issn] = eissn
-                    global_eissn_map[eissn] = issn
-                
-                cs_val = None
-                for cs_col_name in ['CiteScore', 'CiteScore 2024', 'CiteScore 2023', 'Highest CiteScore']:
-                    if cs_col_name in df_cs.columns:
-                        cs_val = parse_float(row.get(cs_col_name))
-                        if cs_val is not None:
-                            break
-                
-                title = str(row.get('Title', row.get('Source Title', ''))).strip()
-                
-                for target_issn in [issn, eissn]:
-                    if not target_issn:
-                        continue
-                    
-                    if target_issn not in journals:
-                        journals[target_issn] = {
-                            "title": title,
-                            "area": "Outras Áreas",
-                            "jcr": None,
-                            "citeScore": cs_val,
-                            "indexers": [],
-                            "metrics": {
-                                "cuiden": None
-                            }
-                        }
-                    else:
-                        if cs_val is not None and journals[target_issn]["citeScore"] is None:
-                            journals[target_issn]["citeScore"] = cs_val
-                        if title and not journals[target_issn]["title"]:
-                            journals[target_issn]["title"] = title
-            logger.info("CiteScore processado com sucesso.")
-        except Exception as e:
-            logger.error(f"Erro ao processar citescore.xlsx: {e}")
+    if not all_rows:
+        return [], []
 
-    # --- 6. PROCESSAR CITESCORE_CACHE.JSON (GERADO PELA API ELSEVIER) ---
-    CITESCORE_CACHE_PATH = os.path.join(DATA_DIR, "citescore_cache.json")
-    if os.path.exists(CITESCORE_CACHE_PATH):
-        logger.info(f"Lendo {CITESCORE_CACHE_PATH} (Cache API Elsevier)...")
-        try:
-            with open(CITESCORE_CACHE_PATH, "r", encoding="utf-8") as f:
-                cs_cache = json.load(f)
-            
-            applied = 0
-            for issn, metrics in cs_cache.items():
-                cs_val = metrics.get("citeScore")
-                if cs_val is not None and issn in journals:
-                    journals[issn]["citeScore"] = cs_val
-                    applied += 1
-            logger.info(f"CiteScore (API Elsevier): {applied} periódicos atualizados do cache.")
-        except Exception as e:
-            logger.error(f"Erro ao processar citescore_cache.json: {e}")
+    headers = [str(c).strip().upper() if c is not None else "" for c in all_rows[0]]
 
-    # --- Resumo de títulos resolvidos ---
-    jcr_resolved = sum(1 for issn in journals if issn != "_meta" and journals[issn].get("title", "").startswith("Periódico do JCR"))
-    scopus_resolved = sum(1 for issn in journals if issn != "_meta" and journals[issn].get("title", "").startswith("Periódico do Scopus"))
-    total_generic = jcr_resolved + scopus_resolved
-    logger.info(f"Títulos genéricos restantes: {total_generic} (JCR: {jcr_resolved}, Scopus: {scopus_resolved})")
+    def find_col(pred):
+        for i, h in enumerate(headers):
+            if pred(h):
+                return i
+        return None
 
-    # --- 7. GRAVAR RESULTADO EM JOURNALS.JSON ---
-    # Adicionar metadados de compilação para rastreabilidade
-    from datetime import datetime
-    journals["_meta"] = {
+    idx_title = find_col(lambda h: h in {"SOURCE TITLE", "TITLE"})
+    idx_issn = find_col(lambda h: h in {"ISSN", "PRINT ISSN"})
+    idx_eissn = find_col(lambda h: h in {"EISSN", "E-ISSN"})
+    idx_cs = find_col(lambda h: h == "CITESCORE" or h.startswith("CITESCORE "))
+    idx_pct = find_col(lambda h: "PERCENTILE" in h)
+    idx_pub = find_col(lambda h: h == "PUBLISHER")
+
+    records = []
+    unresolved_titles = []
+
+    for row in all_rows[1:]:
+        if not row:
+            continue
+        title = str(row[idx_title]).strip() if idx_title is not None and len(row) > idx_title and row[idx_title] is not None else ""
+        if not title:
+            continue
+
+        pub = str(row[idx_pub]).strip() if idx_pub is not None and len(row) > idx_pub and row[idx_pub] is not None else ""
+        issn = normalize_issn(row[idx_issn]) if idx_issn is not None and len(row) > idx_issn else None
+        eissn = normalize_issn(row[idx_eissn]) if idx_eissn is not None and len(row) > idx_eissn else None
+
+        if not issn and not eissn:
+            issn, eissn = resolve_issn_from_catalog(title, pub, scopus_catalog)
+        if not issn and not eissn:
+            norm_t = normalize_title_key(title)
+            if norm_t in jif_title_map:
+                issn, eissn = jif_title_map[norm_t]
+
+        cs_val = parse_float(row[idx_cs]) if idx_cs is not None and len(row) > idx_cs else None
+        cs_pct, cs_cat = parse_highest_percentile_cell(row[idx_pct]) if idx_pct is not None and len(row) > idx_pct else (None, None)
+
+        if not issn and not eissn:
+            unresolved_titles.append(f"{title} (CiteScore={cs_val})")
+            continue
+
+        records.append({
+            "title": title,
+            "issn": issn,
+            "eissn": eissn,
+            "jif": None,
+            "jif_percentile": None,
+            "jif_category": None,
+            "citescore": cs_val,
+            "citescore_percentile": cs_pct,
+            "citescore_category": cs_cat,
+        })
+
+    logger.info(
+        f"  {os.path.basename(filepath)}: {len(records)} registros CiteScore resolvidos "
+        f"({len(unresolved_titles)} sem ISSN no catálogo)."
+    )
+    if unresolved_titles:
+        logger.warning(f"  Títulos sem ISSN no catálogo: {unresolved_titles}")
+    return records, unresolved_titles
+
+
+def merge_journal_records(raw_records: list[dict]) -> tuple[dict[str, dict], dict[str, str]]:
+    """Cruza e unifica registros que compartilham ISSN ou e-ISSN (Union-Find)."""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        if parent[x] != x:
+            parent[x] = find(parent[x])
+        return parent[x]
+
+    def union(a: str, b: str):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for rec in raw_records:
+        issn, eissn = rec.get("issn"), rec.get("eissn")
+        if issn:
+            find(issn)
+        if eissn:
+            find(eissn)
+        if issn and eissn:
+            union(issn, eissn)
+
+    grouped: dict[str, list[dict]] = {}
+    for rec in raw_records:
+        anchor = rec.get("issn") or rec.get("eissn")
+        if not anchor:
+            continue
+        grouped.setdefault(find(anchor), []).append(rec)
+
+    journals: dict[str, dict] = {}
+    eissn_index: dict[str, str] = {}
+
+    for group_records in grouped.values():
+        print_issn = next((r["issn"] for r in group_records if r.get("issn")), None)
+        elec_issn = next(
+            (r["eissn"] for r in group_records if r.get("eissn") and r.get("eissn") != print_issn),
+            None,
+        )
+        canonical_key = print_issn or elec_issn
+        if not canonical_key:
+            continue
+
+        title = ""
+        citescore = None
+        citescore_percentile = None
+        jif = None
+        jif_percentile = None
+
+        for r in group_records:
+            title = choose_preferred_title(title, r.get("title"))
+
+            if r.get("citescore") is not None:
+                if citescore is None or r["citescore"] > citescore:
+                    citescore = r["citescore"]
+
+            if r.get("citescore_percentile") is not None:
+                if citescore_percentile is None or r["citescore_percentile"] > citescore_percentile:
+                    citescore_percentile = r["citescore_percentile"]
+
+            if r.get("jif") is not None:
+                if jif is None or r["jif"] > jif:
+                    jif = r["jif"]
+
+            if r.get("jif_percentile") is not None:
+                if jif_percentile is None or r["jif_percentile"] > jif_percentile:
+                    jif_percentile = r["jif_percentile"]
+
+        journals[canonical_key] = {
+            "title": title,
+            "issn": print_issn,
+            "eissn": elec_issn,
+            "citescore": citescore,
+            "citescore_percentile": citescore_percentile,
+            "jif": jif,
+            "jif_percentile": jif_percentile,
+        }
+
+        # Indexa todos os códigos do componente para resolução cruzada ISSN <-> eISSN
+        all_codes = {
+            code
+            for r in group_records
+            for code in (r.get("issn"), r.get("eissn"))
+            if code
+        }
+        for code in all_codes:
+            if code != canonical_key:
+                eissn_index[code] = canonical_key
+                eissn_index.setdefault(canonical_key, code)
+
+    return journals, eissn_index
+
+
+def discover_files(patterns: list[str]) -> list[str]:
+    """Localiza arquivos sem duplicar em sistemas de arquivos case-insensitive (Windows)."""
+    seen = {}
+    for pat in patterns:
+        for path in glob.glob(os.path.join(DATA_DIR, pat)):
+            norm = os.path.normcase(os.path.abspath(path))
+            seen[norm] = path
+    return [seen[k] for k in sorted(seen)]
+
+
+def compile_database():
+    logger.info("Iniciando compilação da base de periódicos (JIF + CiteScore)...")
+
+    scopus_catalog = load_scopus_catalog(SCOPUS_CATALOG_PATH)
+
+    jif_files = discover_files(["jif_*.xlsx", "jcr_*.xlsx"])
+    citescore_files = discover_files(["citescore*.xlsx"])
+
+    if not jif_files:
+        logger.warning("Nenhum arquivo XLSX de JIF encontrado em data/ (padrão: jif_*.xlsx).")
+    if not citescore_files:
+        logger.warning("Nenhum arquivo XLSX de CiteScore encontrado em data/ (padrão: citescore*.xlsx).")
+
+    all_records: list[dict] = []
+    jif_title_map: dict[str, tuple[str | None, str | None]] = {}
+
+    for jif_path in jif_files:
+        recs = read_jif_xlsx(jif_path, scopus_catalog)
+        all_records.extend(recs)
+        for r in recs:
+            nt = normalize_title_key(r["title"])
+            if nt and nt not in jif_title_map:
+                jif_title_map[nt] = (r["issn"], r["eissn"])
+
+    unresolved_all: list[str] = []
+    for cs_path in citescore_files:
+        recs, unresolved = read_citescore_xlsx(cs_path, scopus_catalog, jif_title_map)
+        all_records.extend(recs)
+        unresolved_all.extend(unresolved)
+
+    journals, eissn_index = merge_journal_records(all_records)
+
+    both_count = sum(
+        1 for j in journals.values()
+        if j["citescore_percentile"] is not None and j["jif_percentile"] is not None
+    )
+    cs_only = sum(
+        1 for j in journals.values()
+        if j["citescore_percentile"] is not None and j["jif_percentile"] is None
+    )
+    jif_only = sum(
+        1 for j in journals.values()
+        if j["citescore_percentile"] is None and j["jif_percentile"] is not None
+    )
+
+    logger.info(
+        f"Cruzamento concluído: {len(journals)} periódicos únicos "
+        f"(Ambos: {both_count} | Só CiteScore: {cs_only} | Só JIF: {jif_only})."
+    )
+
+    output_data = dict(sorted(journals.items(), key=lambda kv: (kv[1]["title"] or "").lower()))
+    output_data["_meta"] = {
         "compiled_at": datetime.now().isoformat(),
-        "total_journals": len([k for k in journals if k != "_meta"]),
+        "total_journals": len(journals),
         "jcr_year": "2025",
-        "cuiden_edition": "2022",
         "sources": {
-            "jcr_files": [os.path.basename(f) for f in sorted(glob.glob(os.path.join(DATA_DIR, "[Jj][Cc][Rr]_*.csv")))],
-            "scopus": "journals_scopus.xlsx" if os.path.exists(os.path.join(DATA_DIR, "journals_scopus.xlsx")) else None,
-            "classificacao": "classificacao.xlsx" if os.path.exists(os.path.join(DATA_DIR, "classificacao.xlsx")) else None,
-            "cuiden": "cuiden_citacion_2022.csv" if os.path.exists(os.path.join(DATA_DIR, "cuiden_citacion_2022.csv")) else None,
+            "jif_files": [os.path.basename(p) for p in jif_files],
+            "citescore_files": [os.path.basename(p) for p in citescore_files],
+            "scopus_catalog": os.path.basename(SCOPUS_CATALOG_PATH) if os.path.exists(SCOPUS_CATALOG_PATH) else None,
         },
-        "eissn_index": global_eissn_map
+        "stats": {
+            "both_metrics": both_count,
+            "citescore_only": cs_only,
+            "jif_only": jif_only,
+            "unresolved_citescore_titles": unresolved_all,
+        },
+        "eissn_index": eissn_index,
     }
 
-    # Apagar caches
-    caches_to_delete = ["scielo_cache.json", "lilacs_cache.json", "latindex_cache.json", "runtime_discoveries.json"]
-    for c in caches_to_delete:
-        p = os.path.join(DATA_DIR, c)
-        if os.path.exists(p):
-            try:
-                os.remove(p)
-                logger.info(f"Cache removido: {c}")
-            except Exception as e:
-                pass
+    with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
+        json.dump(output_data, f, indent=2, ensure_ascii=False)
 
-    logger.info(f"Gravando base consolidada contendo {len(journals) - 1} periódicos...")
-    try:
-        with open(OUTPUT_PATH, 'w', encoding='utf-8') as f:
-            json.dump(journals, f, indent=2, ensure_ascii=False)
-        logger.info(f"Banco de dados compilado com sucesso e salvo em: {OUTPUT_PATH}")
-    except Exception as e:
-        logger.error(f"Erro ao gravar arquivo journals.json: {e}")
+    logger.info(f"Arquivo gerado com sucesso: {OUTPUT_PATH}")
+
 
 if __name__ == "__main__":
     compile_database()
