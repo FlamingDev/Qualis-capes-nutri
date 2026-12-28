@@ -180,45 +180,56 @@ export function generateCSV(classifiedItems, meta = {}) {
 
   // Bloco de metadados de auditoria (visível como comentários # no topo)
   if (meta.date || meta.compiledAt || meta.jcrYear) {
-    rows.push('# ===== METADADOS DA CONSULTA =====');
+    rows.push('# ===== METADADOS DA CONSULTA (PPGN / NUTRIÇÃO) =====');
     if (meta.date) rows.push(`# Data da consulta: ${meta.date}`);
     if (meta.compiledAt) rows.push(`# Base compilada em: ${meta.compiledAt}`);
     if (meta.jcrYear) rows.push(`# Edicao JCR: ${meta.jcrYear}`);
-    if (meta.cuidenEdition) rows.push(`# Edicao CUIDEN: ${meta.cuidenEdition}`);
     if (meta.totalItems !== undefined) rows.push(`# Total de itens: ${meta.totalItems}`);
     rows.push('# ===== DADOS =====');
   }
 
   const headers = [
-    'Título do Artigo',
+    'Título / Artigo',
     'ISSN',
+    'e-ISSN',
     'Status da Consulta',
-    'Área CAPES',
-    'JCR',
-    'CiteScore',
-    'Indexadores Ativos',
-    'CUIDEN (Índice)',
+    'JIF (JCR)',
+    'Percentil JIF (%)',
+    'CiteScore (Scopus)',
+    'Percentil CiteScore (%)',
+    'Maior Percentil (%)',
+    'Métrica Vencedora',
     'Estrato Final (Qualis)',
     'Justificativa da Regra'
   ];
 
   rows.push(headers.map(escapeCSV).join(delimiter));
 
+  const fmtBr = (v) => (typeof v === 'number' ? v.toString().replace('.', ',') : '');
+
   for (const item of classifiedItems) {
-    const indexersStr = Array.isArray(item.indexers) ? item.indexers.join(', ') : '';
-    const cuidenVal = (item.metrics && item.metrics.cuiden) ? item.metrics.cuiden : '';
-    
+    const jifVal = typeof item.jif === 'number' ? item.jif : item.jcr;
+    const csVal = typeof item.citescore === 'number' ? item.citescore : item.citeScore;
+    const jifPct = typeof item.jif_percentile === 'number' ? item.jif_percentile : null;
+    const csPct = typeof item.citescore_percentile === 'number' ? item.citescore_percentile : null;
+    const pcts = [jifPct, csPct].filter(v => v !== null);
+    const maxPct = typeof item.max_percentile === 'number' ? item.max_percentile : (pcts.length ? Math.max(...pcts) : null);
+    const metricMap = { citescore: 'CiteScore', jif: 'JIF', tie: 'Empate (CiteScore = JIF)', none: 'Sem indicador' };
+    const selectedLabel = metricMap[item.classification?.selected_metric] || '';
+
     const row = [
       item.title,
       item.issn,
+      item.eissn || '',
       item.data_status === 'error' ? 'ERRO TÉCNICO' : item.data_status === 'invalid' ? 'ISSN INVÁLIDO' : item.data_status === 'partial' ? 'DADOS PARCIAIS' : 'CONCLUÍDA',
-      item.area,
-      item.jcr !== null ? item.jcr.toString().replace('.', ',') : '', // Formato brasileiro de decimais
-      item.citeScore !== null ? item.citeScore.toString().replace('.', ',') : '',
-      indexersStr,
-      cuidenVal !== '' ? cuidenVal.toString().replace('.', ',') : '',
-      item.classification.estrato,
-      item.classification.justification
+      fmtBr(jifVal),
+      fmtBr(jifPct),
+      fmtBr(csVal),
+      fmtBr(csPct),
+      fmtBr(maxPct),
+      selectedLabel,
+      item.classification?.estrato || 'NC',
+      item.classification?.justification || ''
     ];
 
     rows.push(row.map(escapeCSV).join(delimiter));

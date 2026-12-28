@@ -214,8 +214,5 @@ circuit_elsevier = CircuitBreaker("elsevier", failure_threshold=3, window_second
 
 def get_all_circuit_statuses() -> dict:
     return {
-        "scielo": circuit_scielo.get_status(),
-        "lilacs": circuit_lilacs.get_status(),
-        "latindex": circuit_latindex.get_status(),
         "elsevier": circuit_elsevier.get_status(),
     }

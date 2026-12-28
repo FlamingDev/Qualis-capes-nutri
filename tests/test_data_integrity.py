@@ -1,4 +1,4 @@
-"""Regressões para identidade de periódicos e estados de consulta."""
+"""Regressões para identidade de periódicos (ISSN/e-ISSN) e estados de consulta — Nutrição."""
 
 import asyncio
 from datetime import datetime
@@ -8,11 +8,12 @@ from api.models import ClassificationResult, ClassifyResponse
 
 
 def test_print_and_electronic_issn_resolve_to_one_journal():
-    printed = enricher.find_journal("0034-7167")
-    electronic = enricher.find_journal("1984-0446")
+    printed = enricher.find_journal("0261-5614")
+    electronic = enricher.find_journal("1532-1983")
 
+    assert printed is not None
     assert printed is electronic
-    assert enricher.resolve_issn("1984-0446") == "0034-7167"
+    assert enricher.resolve_issn("1532-1983") == "0261-5614"
     assert len(enricher.load_database()) < enricher.get_identifier_count()
 
 
@@ -21,7 +22,8 @@ def test_transient_error_is_never_a_valid_negative_cache_entry():
         "1234-5679": {
             "status": "error",
             "updated_at": datetime.now().strftime("%Y-%m-%d"),
-            "scielo": False,
+            "citescore": None,
+            "citescore_percentile": None,
         }
     }
 
@@ -30,15 +32,13 @@ def test_transient_error_is_never_a_valid_negative_cache_entry():
 
 def test_response_mutable_defaults_are_isolated():
     first = ClassifyResponse(
-        issn="0034-7167",
-        title="A",
-        area="Enfermagem",
+        issn="0261-5614",
+        title="Clinical Nutrition",
         classification=ClassificationResult(estrato="A1", justification="teste"),
     )
     second = ClassifyResponse(
-        issn="1984-0446",
-        title="B",
-        area="Enfermagem",
+        issn="2072-6643",
+        title="Nutrients",
         classification=ClassificationResult(estrato="A1", justification="teste"),
     )
 
@@ -46,27 +46,38 @@ def test_response_mutable_defaults_are_isolated():
     assert second.warnings == []
 
 
-def test_all_external_failures_produce_technical_error(monkeypatch):
-    async def scielo(*_args):
-        return {"scielo": False, "revenf": False, "status": "error", "error": "SciELO indisponível"}
+def test_external_elsevier_failure_produces_technical_error(monkeypatch):
+    async def citescore_fail(*_args):
+        return {
+            "citescore": None,
+            "citescore_percentile": None,
+            "found_in_scopus": False,
+            "status": "error",
+            "error": "API Elsevier temporariamente indisponível",
+        }
 
-    async def lilacs(*_args):
-        return {"lilacs": False, "bdenf": False, "status": "error", "error": "LILACS indisponível"}
+    monkeypatch.setattr(enricher, "fetch_citescore_result", citescore_fail)
 
-    async def latindex(*_args):
-        return {"latindex": False, "status": "error", "error": "Latindex indisponível"}
-
-    async def citescore(*_args):
-        return {"citeScore": None, "status": "error", "error": "Elsevier indisponível"}
-
-    monkeypatch.setattr(enricher, "fetch_scielo", scielo)
-    monkeypatch.setattr(enricher, "fetch_lilacs", lilacs)
-    monkeypatch.setattr(enricher, "fetch_latindex", latindex)
-    monkeypatch.setattr(enricher, "fetch_citescore_result", citescore)
-
-    # ISSN válido e ausente da base local.
+    # ISSN matematicamente válido e ausente da base local.
     result = asyncio.run(enricher.enrich_and_classify("0000-0019", None))
 
     assert result["data_status"] == "error"
     assert result["title"] == "Consulta não concluída"
-    assert len(result["warnings"]) == 4
+    assert len(result["warnings"]) == 1
+
+
+def test_unindexed_valid_issn_gets_estrato_c(monkeypatch):
+    async def citescore_not_found(*_args):
+        return {
+            "citescore": None,
+            "citescore_percentile": None,
+            "found_in_scopus": False,
+            "status": "not_found",
+        }
+
+    monkeypatch.setattr(enricher, "fetch_citescore_result", citescore_not_found)
+
+    result = asyncio.run(enricher.enrich_and_classify("0000-0019", None))
+
+    assert result["data_status"] == "complete"
+    assert result["classification"]["estrato"] == "C"

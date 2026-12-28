@@ -14,6 +14,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from . import cache
+from . import classification_config
 from . import engine
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +28,7 @@ def get_api_key() -> str:
     return os.environ.get("ELSEVIER_API_KEY", "")
 
 _journals_db: dict[str, dict] | None = None
+_journals_mtime: float = 0.0
 _issn_index: dict[str, str] = {}
 _database_meta: dict = {}
 _title_index: dict[str, list[str]] = {}
@@ -154,7 +156,7 @@ def _fuzzy_match_name(query: str, db_items: list[dict], threshold: float = 0.90)
             candidates.append((item.get("issn"), item.get("title"), score))
     candidates.sort(key=lambda x: x[2], reverse=True)
     return [
-        {"issn": issn, "title": title, "area": "Outras Áreas", "source": "local-fuzzy"}
+        {"issn": issn, "title": title, "area": "Nutrição", "source": "local-fuzzy"}
         for issn, title, _ in candidates[:20]
     ]
 
@@ -274,40 +276,54 @@ def normalize_issn(issn: str) -> str:
 
 _db_lock = threading.Lock()
 
+def _pick_max_num(v1, v2) -> float | None:
+    n1 = float(v1) if isinstance(v1, (int, float)) and not isinstance(v1, bool) else None
+    n2 = float(v2) if isinstance(v2, (int, float)) and not isinstance(v2, bool) else None
+    if n1 is None:
+        return n2
+    if n2 is None:
+        return n1
+    return n1 if n1 >= n2 else n2
+
+
 def _merge_records(r1: dict, r2: dict) -> dict:
-    if not r1: return r2
-    if not r2: return r1
-    
-    jcr = r1.get("jcr")
-    jcr2 = r2.get("jcr")
-    if jcr2 is not None and (jcr is None or jcr2 > jcr):
-        jcr = jcr2
+    if not r1:
+        return dict(r2) if r2 else {}
+    if not r2:
+        return dict(r1)
 
-    cs = r1.get("citeScore")
-    cs2 = r2.get("citeScore")
-    if cs2 is not None and (cs is None or cs2 > cs):
-        cs = cs2
+    jif = _pick_max_num(r1.get("jif") if r1.get("jif") is not None else r1.get("jcr"),
+                        r2.get("jif") if r2.get("jif") is not None else r2.get("jcr"))
+    jif_pct = _pick_max_num(r1.get("jif_percentile"), r2.get("jif_percentile"))
 
-    idx = set(r1.get("indexers", []))
-    idx.update(r2.get("indexers", []))
+    cs = _pick_max_num(r1.get("citescore") if r1.get("citescore") is not None else r1.get("citeScore"),
+                       r2.get("citescore") if r2.get("citescore") is not None else r2.get("citeScore"))
+    cs_pct = _pick_max_num(r1.get("citescore_percentile"), r2.get("citescore_percentile"))
 
     t1 = r1.get("title") or ""
     t2 = r2.get("title") or ""
-    title = t1 if len(t1) >= len(t2) else t2
+    if t1.isupper() and t2 and not t2.isupper():
+        title = t2
+    elif t2.isupper() and t1 and not t1.isupper():
+        title = t1
+    else:
+        title = t1 if len(t1) >= len(t2) else t2
 
-    area = r1.get("area", "Outras Áreas")
-    if r2.get("area") == "Enfermagem":
-        area = "Enfermagem"
+    issn = r1.get("issn") or r2.get("issn")
+    eissn = r1.get("eissn") or r2.get("eissn")
+    if eissn == issn:
+        eissn = None
 
     merged = {
         "title": title,
-        "area": area,
-        "jcr": jcr,
-        "citeScore": cs,
-        "indexers": list(idx),
-        "metrics": {
-            "cuiden": r1.get("metrics", {}).get("cuiden") or r2.get("metrics", {}).get("cuiden")
-        }
+        "issn": issn,
+        "eissn": eissn,
+        "citescore": cs,
+        "citescore_percentile": cs_pct,
+        "citescore_category": r1.get("citescore_category") or r2.get("citescore_category"),
+        "jif": jif,
+        "jif_percentile": jif_pct,
+        "jif_category": r1.get("jif_category") or r2.get("jif_category"),
     }
 
     variants = set(r1.get("_variants_raw") or [])
@@ -318,28 +334,27 @@ def _merge_records(r1: dict, r2: dict) -> dict:
         variants.add(t2)
     if variants:
         merged["_variants_raw"] = sorted(variants)
-    
-    for k in ["scieloUpdatedAt", "lilacsUpdatedAt", "latindexUpdatedAt"]:
-        if k in r1 or k in r2:
-            merged[k] = r1.get(k) or r2.get(k)
-            
+
     return merged
 
 def load_database() -> dict[str, dict]:
-    global _journals_db, _issn_index, _database_meta, _db_summary_cache
-    
-    # Fast path if already loaded
-    if _journals_db is not None:
+    global _journals_db, _journals_mtime, _issn_index, _database_meta, _db_summary_cache
+
+    current_mtime = os.path.getmtime(JOURNALS_PATH) if os.path.exists(JOURNALS_PATH) else 0.0
+
+    # Fast path se já carregado e o arquivo journals.json não foi recompilado no disco
+    if _journals_db is not None and current_mtime == _journals_mtime:
         return _journals_db
 
     with _db_lock:
-        # Double-check locking pattern
-        if _journals_db is not None:
+        current_mtime = os.path.getmtime(JOURNALS_PATH) if os.path.exists(JOURNALS_PATH) else 0.0
+        if _journals_db is not None and current_mtime == _journals_mtime:
             return _journals_db
 
         if not os.path.exists(JOURNALS_PATH):
             logger.warning(f"Arquivo {JOURNALS_PATH} nao encontrado.")
             _journals_db = {}
+            _journals_mtime = 0.0
             return _journals_db
 
         try:
@@ -427,18 +442,13 @@ def load_database() -> dict[str, dict]:
                 
                 canonical = _issn_index.get(issn, issn)
                 if canonical not in temp_db:
-                    temp_db[canonical] = record
+                    temp_db[canonical] = _merge_records({}, record)
                     _issn_index[issn] = canonical
                 else:
-                    db_rec = temp_db[canonical]
-                    new_idx = set(db_rec.get("indexers", []))
-                    new_idx.update(record.get("indexers", []))
-                    db_rec["indexers"] = list(new_idx)
-                    for k in ["scieloUpdatedAt", "lilacsUpdatedAt", "latindexUpdatedAt"]:
-                        if k in record:
-                            db_rec[k] = record[k]
+                    temp_db[canonical] = _merge_records(temp_db[canonical], record)
 
             _journals_db = temp_db
+            _journals_mtime = current_mtime
             _build_title_index()
             _load_server_aliases()
             _load_crossref_cache()
@@ -484,7 +494,7 @@ def build_summary_cache(db: dict[str, dict]) -> list[dict]:
         items.append({
             "issn": issn,
             "title": record.get("title", ""),
-            "area": record.get("area", "Outras Áreas"),
+            "area": "Nutrição",
         })
     return items
 
@@ -495,220 +505,160 @@ def get_db_summary() -> list[dict]:
     return build_summary_cache(load_database())
 
 
-# ISSNs de periódicos estabelecidos de Enfermagem que devem estar no Latindex.
-# Se TODOS falharem, o scraping do Latindex provavelmente quebrou.
-_LATINDEX_CANARY_ISSNS = ["0034-7167", "1518-8345"]
+def _as_list(node) -> list:
+    if isinstance(node, list):
+        return node
+    if isinstance(node, dict):
+        return [node]
+    return []
 
 
-async def run_latindex_canary(http_client: httpx.AsyncClient):
-    """Verifica se o scraping do Latindex está funcionando.
-    
-    Consulta ISSNs canários conhecidos. Se todos falharem, loga WARNING.
-    Deve ser chamado no startup do servidor.
+def parse_elsevier_citescore_payload(data: dict, reference_year: str | None = None) -> dict:
+    """Extrai título, ISSN/eISSN, CiteScore e maior percentil do JSON da API Elsevier (view=CITESCORE).
+
+    Se `reference_year` (ex.: "2025", vindo de METRICS_YEAR) for informado, busca especificamente
+    as métricas e percentis daquele ano-base; se vazio/None, usa o último ano 'Complete' da API.
     """
-    failures = 0
-    for issn in _LATINDEX_CANARY_ISSNS:
-        cached = cache.check_cache_validity(cache.get_latindex_cache(), issn)
-        if cached:
-            continue
-        result = await fetch_latindex(issn, http_client)
-        if not result.get("latindex"):
-            failures += 1
-    if failures == len(_LATINDEX_CANARY_ISSNS):
-        logger.warning(
-            "Latindex canary: TODOS os ISSNs canarios falharam. "
-            "O scraping do Latindex pode estar quebrado. "
-            "Classificacoes A8 podem estar incorretas."
-        )
-
-
-async def fetch_scielo(issn: str, http_client: httpx.AsyncClient) -> dict:
-    cached = cache.check_cache_validity(cache.get_scielo_cache(), issn)
-    if cached:
-        return cached
-
-    cb = cache.circuit_scielo
-    if not cb.allow_request():
-        return {"scielo": False, "revenf": False, "title": None, "updated_at": None, "status": "error", "error": "SciELO temporariamente indisponível", "circuit": "open"}
-
-    url = f"https://articlemeta.scielo.org/api/v1/journal/?issn={issn}"
-    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.5"}
-
-    try:
-        response = await http_client.get(url, headers=headers, timeout=10)
-        response.raise_for_status()
-        data = response.json()
-
-        scielo = len(data) > 0
-        revenf = any(
-            item.get("collection") == "rve"
-            for item in (data if isinstance(data, list) else [])
-        )
-        title = None
-        if scielo and isinstance(data, list):
-            v100 = data[0].get("v100")
-            if v100 and isinstance(v100, list) and len(v100) > 0:
-                title = v100[0].get("_")
-
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        result = {
-            "scielo": scielo,
-            "revenf": revenf,
-            "title": title,
-            "updated_at": today_str,
-            "status": "ok",
-        }
-        cache.save_scielo_cache({issn: result})
-        cb.record_success()
-        return result
-    except Exception as exc:
-        cb.record_failure()
-        logger.warning("Falha ao consultar SciELO para %s: %s", issn, exc)
+    entries = (data.get("serial-metadata-response") or {}).get("entry") or []
+    entries = _as_list(entries)
+    if not entries:
         return {
-            "scielo": False, "revenf": False, "title": None,
-            "updated_at": None, "status": "error",
-            "error": "SciELO temporariamente indisponível",
+            "found_in_scopus": False,
+            "title": None,
+            "issn": None,
+            "eissn": None,
+            "citescore": None,
+            "citescore_percentile": None,
+            "citescore_category": None,
+            "citescore_year": None,
         }
 
+    entry = entries[0]
+    title = entry.get("dc:title")
+    issn = normalize_issn(str(entry.get("prism:issn") or "")) or None
+    eissn = normalize_issn(str(entry.get("prism:eIssn") or "")) or None
 
-LILACS_PRIMARY_URL = "https://fi-admin-api.bvsalud.org/api/title/search/"
-LILACS_FALLBACK_URL = "https://lilacs.bvsalud.org/wp-json/test/v1/bvs/journals/search"
+    subject_names: dict[str, str] = {}
+    for sa in _as_list(entry.get("subject-area")):
+        code = str(sa.get("@code") or "").strip()
+        name = str(sa.get("$") or "").strip()
+        if code and name:
+            subject_names[code] = name
 
+    cs_info = entry.get("citeScoreYearInfoList") or {}
+    current_metric_year = str(cs_info.get("citeScoreCurrentMetricYear") or "").strip()
+    year_blocks = _as_list(cs_info.get("citeScoreYearInfo"))
 
-def _parse_lilacs_response(raw_data: dict) -> dict | None:
-    response_data = raw_data.get("diaServerResponse", [{}])[0].get("response", {})
-    if not response_data:
-        response_data = raw_data.get("data", {}).get("diaServerResponse", [{}])[0].get("response", {})
-    if response_data:
-        return response_data
-    return None
+    complete_blocks = [
+        b for b in year_blocks
+        if str(b.get("@status") or "").strip().lower() == "complete"
+    ]
 
+    pinned_year = (
+        reference_year.strip()
+        if reference_year is not None
+        else classification_config.get_metrics_year()
+    )
 
-async def _try_fetch_lilacs(url: str, issn: str, http_client: httpx.AsyncClient) -> dict | None:
-    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.5"}
-    try:
-        response = await http_client.get(url, params={"q": issn}, headers=headers, timeout=10)
-        raw_data = response.json()
-        response_data = _parse_lilacs_response(raw_data)
-        if response_data is None:
-            return None
+    chosen_block = None
+    if pinned_year:
+        # Quando um ano de referência é fixado (ex.: METRICS_YEAR=2025), exige esse ano
+        chosen_block = next(
+            (b for b in complete_blocks if str(b.get("@year") or "").strip() == pinned_year),
+            None,
+        )
+    else:
+        if current_metric_year:
+            chosen_block = next(
+                (b for b in complete_blocks if str(b.get("@year") or "").strip() == current_metric_year),
+                None,
+            )
+        if chosen_block is None and complete_blocks:
+            chosen_block = max(
+                complete_blocks,
+                key=lambda b: int(str(b.get("@year") or "0")) if str(b.get("@year") or "").isdigit() else 0,
+            )
 
-        num_found = response_data.get("numFound", 0)
-        docs = response_data.get("docs", [])
+    cite_score = None
+    max_percentile = None
+    best_category = None
+    selected_year = str(chosen_block.get("@year") or "").strip() if chosen_block else None
 
-        if num_found < 1 or not docs:
-            return {"lilacs": False, "bdenf": False, "title": None, "issn": None}
+    if chosen_block:
+        for info_list in _as_list(chosen_block.get("citeScoreInformationList")):
+            cs_infos = _as_list(info_list.get("citeScoreInfo"))
+            all_doc_infos = [ci for ci in cs_infos if str(ci.get("docType") or "").lower() == "all"]
+            active_infos = all_doc_infos or cs_infos
+            for ci in active_infos:
+                if cite_score is None and ci.get("citeScore") is not None:
+                    try:
+                        cite_score = round(float(ci["citeScore"]), 1)
+                    except (ValueError, TypeError):
+                        pass
+                for rank_item in _as_list(ci.get("citeScoreSubjectRank")):
+                    pct_raw = rank_item.get("percentile")
+                    if pct_raw is None:
+                        continue
+                    try:
+                        pct_val = float(pct_raw)
+                    except (ValueError, TypeError):
+                        continue
+                    subj_code = str(rank_item.get("subjectCode") or "").strip()
+                    subj_name = subject_names.get(subj_code) or (f"ASJC {subj_code}" if subj_code else None)
+                    if max_percentile is None or pct_val > max_percentile:
+                        max_percentile = pct_val
+                        best_category = subj_name
 
-        indexed_dbs = docs[0].get("indexed_database", [])
-        issn_list = docs[0].get("issn", [])
-        return {
-            "lilacs": True,
-            "bdenf": any("BDENF" in db.upper() for db in indexed_dbs),
-            "title": docs[0].get("title"),
-            "issn": issn_list[0] if issn_list else None,
-        }
-    except Exception:
-        return None
+        # Fallback no campo raiz apenas se o ano escolhido coincidir com o ano corrente da API
+        if cite_score is None and selected_year and selected_year == current_metric_year:
+            cs_raw = cs_info.get("citeScoreCurrentMetric")
+            if cs_raw is not None:
+                try:
+                    cite_score = round(float(cs_raw), 1)
+                except (ValueError, TypeError):
+                    pass
 
-
-async def fetch_lilacs(issn: str, http_client: httpx.AsyncClient) -> dict:
-    cached = cache.check_cache_validity(cache.get_lilacs_cache(), issn)
-    if cached:
-        return cached
-
-    cb = cache.circuit_lilacs
-    if not cb.allow_request():
-        return {"lilacs": False, "bdenf": False, "title": None, "issn": None, "updated_at": None, "status": "error", "error": "LILACS temporariamente indisponível", "circuit": "open"}
-
-    result = await _try_fetch_lilacs(LILACS_PRIMARY_URL, issn, http_client)
-
-    if result is None:
-        result = await _try_fetch_lilacs(LILACS_FALLBACK_URL, issn, http_client)
-
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    if result:
-        result["updated_at"] = today_str
-        result["status"] = "ok"
-        cache.save_lilacs_cache({issn: result})
-        cb.record_success()
-        return result
-
-    cb.record_failure()
     return {
-        "lilacs": False, "bdenf": False, "title": None, "issn": None,
-        "updated_at": None, "status": "error",
-        "error": "LILACS temporariamente indisponível",
+        "found_in_scopus": bool(title or cite_score is not None or max_percentile is not None),
+        "title": title,
+        "issn": issn,
+        "eissn": eissn,
+        "citescore": cite_score,
+        "citescore_percentile": max_percentile,
+        "citescore_category": best_category,
+        "citescore_year": selected_year,
     }
-
-
-async def fetch_latindex(issn: str, http_client: httpx.AsyncClient) -> dict:
-    cached = cache.check_cache_validity(cache.get_latindex_cache(), issn)
-    if cached:
-        return cached
-
-    cb = cache.circuit_latindex
-    if not cb.allow_request():
-        return {"latindex": False, "title": None, "updated_at": None, "status": "error", "error": "Latindex temporariamente indisponível", "circuit": "open"}
-
-    url = f"https://www.latindex.org/latindex/bAvanzada/resultado?idMod=0&send=Buscar&issn={issn}"
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml",
-        "User-Agent": "Mozilla/5.5",
-    }
-
-    try:
-        response = await http_client.get(url, headers=headers, timeout=10)
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-
-        result_text = soup.find(string=re.compile(r"Resultado:\s*.*\s*Revistas?"))
-        has_results = result_text is not None and "0" not in result_text
-
-        latindex = False
-        title = None
-        if has_results:
-            ficha_link = soup.find("a", href=re.compile(r"/latindex/ficha/\d+"))
-            if ficha_link:
-                title = ficha_link.get_text(strip=True)
-                latindex = True
-
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        result = {
-            "latindex": latindex,
-            "title": title,
-            "updated_at": today_str,
-            "status": "ok",
-        }
-        cache.save_latindex_cache({issn: result})
-        cb.record_success()
-        return result
-    except Exception as exc:
-        cb.record_failure()
-        logger.warning("Falha ao consultar Latindex para %s: %s", issn, exc)
-        return {
-            "latindex": False, "title": None, "updated_at": None,
-            "status": "error", "error": "Latindex temporariamente indisponível",
-        }
 
 
 async def fetch_citescore_result(issn: str, http_client: httpx.AsyncClient) -> dict:
+    ref_year = classification_config.get_metrics_year()
     citescore_cache = cache.get_citescore_cache()
     cached = cache.check_cache_validity(citescore_cache, issn, ttl_days=7)
-    if cached:
+    if cached and "citescore_percentile" in cached and cached.get("reference_year") == ref_year:
         return cached
 
     api_key = get_api_key()
     if not api_key:
         return {
-            "citeScore": None, "status": "unavailable",
-            "error": "CiteScore não avaliado: chave Elsevier ausente",
+            "citescore": None,
+            "citeScore": None,
+            "citescore_percentile": None,
+            "citescore_category": None,
+            "found_in_scopus": False,
+            "status": "unavailable",
+            "error": "CiteScore não avaliado: chave ELSEVIER_API_KEY ausente",
         }
 
     cb = cache.circuit_elsevier
     if not cb.allow_request():
         return {
-            "citeScore": None, "status": "error",
-            "error": "Elsevier temporariamente indisponível",
+            "citescore": None,
+            "citeScore": None,
+            "citescore_percentile": None,
+            "citescore_category": None,
+            "found_in_scopus": False,
+            "status": "error",
+            "error": "API Elsevier temporariamente indisponível",
         }
 
     url = f"{ELSEVIER_BASE}/{issn}?view=CITESCORE"
@@ -718,31 +668,48 @@ async def fetch_citescore_result(issn: str, http_client: httpx.AsyncClient) -> d
     }
 
     try:
-        response = await http_client.get(url, headers=headers, timeout=10)
+        response = await http_client.get(url, headers=headers, timeout=12)
+        today_str = datetime.now().strftime("%Y-%m-%d")
         if response.status_code == 404:
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            result = {"citeScore": None, "source": "api", "status": "not_found", "updated_at": today_str}
+            result = {
+                "citescore": None,
+                "citeScore": None,
+                "citescore_percentile": None,
+                "citescore_category": None,
+                "found_in_scopus": False,
+                "title": None,
+                "issn": None,
+                "eissn": None,
+                "source": "api",
+                "reference_year": ref_year,
+                "status": "not_found",
+                "updated_at": today_str,
+            }
             cache.save_citescore_cache({issn: result})
             cb.record_success()
             return result
+
         response.raise_for_status()
-        data = response.json()
+        parsed = parse_elsevier_citescore_payload(response.json(), reference_year=ref_year)
+        cs_val = parsed["citescore"]
+        cs_pct = parsed["citescore_percentile"]
+        status = "ok" if (cs_val is not None or cs_pct is not None) else ("no_metric" if parsed["found_in_scopus"] else "not_found")
 
-        entries = data.get("serial-metadata-response", {}).get("entry", [])
-        cite_score = None
-        if entries:
-            cs_info = entries[0].get("citeScoreYearInfoList", {})
-            cs_value = cs_info.get("citeScoreCurrentMetric")
-            if cs_value is not None:
-                try:
-                    cite_score = round(float(cs_value), 1)
-                except (ValueError, TypeError):
-                    pass
-
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        status = "ok" if cite_score is not None else "not_found"
-        result = {"citeScore": cite_score, "source": "api", "status": status, "updated_at": today_str}
-        
+        result = {
+            "citescore": cs_val,
+            "citeScore": cs_val,
+            "citescore_percentile": cs_pct,
+            "citescore_category": parsed["citescore_category"],
+            "citescore_year": parsed["citescore_year"],
+            "reference_year": ref_year,
+            "found_in_scopus": parsed["found_in_scopus"],
+            "title": parsed["title"],
+            "issn": parsed["issn"],
+            "eissn": parsed["eissn"],
+            "source": "api",
+            "status": status,
+            "updated_at": today_str,
+        }
         cache.save_citescore_cache({issn: result})
         cb.record_success()
         return result
@@ -750,15 +717,20 @@ async def fetch_citescore_result(issn: str, http_client: httpx.AsyncClient) -> d
         cb.record_failure()
         logger.warning("Falha ao consultar Elsevier para %s: %s", issn, exc)
         return {
-            "citeScore": None, "status": "error",
-            "error": "Elsevier temporariamente indisponível",
+            "citescore": None,
+            "citeScore": None,
+            "citescore_percentile": None,
+            "citescore_category": None,
+            "found_in_scopus": False,
+            "status": "error",
+            "error": "API Elsevier temporariamente indisponível",
         }
 
 
 async def fetch_citescore(issn: str, http_client: httpx.AsyncClient) -> float | None:
     """Compatibilidade: retorna apenas o valor numérico do CiteScore."""
     result = await fetch_citescore_result(issn, http_client)
-    return result.get("citeScore")
+    return result.get("citescore")
 
 
 def _service_warning(source: str, result: dict) -> dict | None:
@@ -771,266 +743,184 @@ def _service_warning(source: str, result: dict) -> dict | None:
     }
 
 
+def _build_response(
+    normalized_issn: str,
+    record: dict,
+    classification: dict,
+    warnings: list[dict],
+    data_status: str,
+    citescore_from_api: bool = False,
+) -> dict:
+    jif_val = record.get("jif") if record.get("jif") is not None else record.get("jcr")
+    jif_pct = record.get("jif_percentile")
+    cs_val = record.get("citescore") if record.get("citescore") is not None else record.get("citeScore")
+    cs_pct = record.get("citescore_percentile")
+
+    pcts = [p for p in (cs_pct, jif_pct) if isinstance(p, (int, float))]
+    max_pct = max(pcts) if pcts else None
+
+    indexers: list[str] = []
+    if cs_val is not None or cs_pct is not None:
+        indexers.append("SCOPUS")
+    if jif_val is not None or jif_pct is not None:
+        indexers.append("JCR")
+
+    return {
+        "issn": record.get("issn") or normalized_issn,
+        "eissn": record.get("eissn"),
+        "title": record.get("title") or "Periódico sem título",
+        "area": "Nutrição",
+        "jif": jif_val,
+        "jif_percentile": jif_pct,
+        "citescore": cs_val,
+        "citescore_percentile": cs_pct,
+        "max_percentile": max_pct,
+        "jcr": jif_val,
+        "citeScore": cs_val,
+        "indexers": indexers,
+        "classification": classification,
+        "data_status": data_status,
+        "warnings": warnings,
+        "jcr_source": "JCR (base local)" if (jif_val is not None or jif_pct is not None) else None,
+        "citescore_source": (
+            "Elsevier API" if citescore_from_api else ("Scopus (base local)" if (cs_val is not None or cs_pct is not None) else None)
+        ),
+    }
+
+
 async def enrich_and_classify(issn: str, http_client: httpx.AsyncClient) -> dict:
     db = load_database()
     normalized = normalize_issn(issn)
     if not normalized:
         return {
             "issn": issn,
+            "eissn": None,
             "title": "ISSN inválido",
-            "area": "Outras Áreas",
+            "area": "Nutrição",
+            "jif": None,
+            "jif_percentile": None,
+            "citescore": None,
+            "citescore_percentile": None,
+            "max_percentile": None,
             "jcr": None,
             "citeScore": None,
             "indexers": [],
-            "metrics": {"cuiden": None},
-            "classification": {"estrato": "NC", "justification": "ISSN em formato inválido."},
+            "classification": {
+                "estrato": "NC",
+                "justification": "ISSN em formato inválido.",
+                "selected_metric": "none",
+                "winning_percentile": None,
+                "interval_label": None,
+                "all_candidates": [],
+            },
             "data_status": "invalid",
             "warnings": [],
-            "scieloUpdatedAt": None,
-            "lilacsUpdatedAt": None,
-            "latindexUpdatedAt": None,
+            "jcr_source": None,
+            "citescore_source": None,
         }
 
     canonical = resolve_issn(normalized)
     db_record = db.get(canonical)
     warnings: list[dict] = []
-    checked_sources: set[str] = set()
-    citescore_result: dict | None = None
+    citescore_from_api = False
 
+    # Caso 1: Periódico ausente do journals.json local → consultar API Elsevier
     if not db_record:
-        scielo_data, lilacs_data, latindex_data, citescore_result = await _gather(
-            fetch_scielo(normalized, http_client),
-            fetch_lilacs(normalized, http_client),
-            fetch_latindex(normalized, http_client),
-            fetch_citescore_result(normalized, http_client),
-        )
-        checked_sources.update({"scielo", "lilacs", "latindex", "elsevier"})
-        for source, result in (
-            ("SciELO", scielo_data), ("LILACS", lilacs_data),
-            ("Latindex", latindex_data), ("Elsevier", citescore_result),
-        ):
-            warning = _service_warning(source, result)
-            if warning:
-                warnings.append(warning)
-
-        if (
-            scielo_data.get("scielo") or lilacs_data.get("lilacs")
-            or lilacs_data.get("bdenf") or latindex_data.get("latindex")
-            or citescore_result.get("citeScore") is not None
-        ):
-            db_record = {
-                "title": scielo_data.get("title") or lilacs_data.get("title") or latindex_data.get("title") or "Periódico identificado pela Elsevier",
-                "area": "Enfermagem" if (scielo_data.get("revenf") or lilacs_data.get("bdenf")) else "Outras Áreas",
-                "jcr": None,
-                "citeScore": citescore_result.get("citeScore"),
-                "indexers": [],
-                "metrics": {"cuiden": None},
-            }
-
-            if scielo_data.get("scielo"):
-                db_record["indexers"].append("SCIELO")
-                db_record["scieloUpdatedAt"] = scielo_data.get("updated_at")
-                if scielo_data.get("revenf"):
-                    db_record["indexers"].append("RevEnf")
-            if lilacs_data.get("lilacs"):
-                db_record["indexers"].append("LILACS")
-                db_record["lilacsUpdatedAt"] = lilacs_data.get("updated_at")
-            if lilacs_data.get("bdenf"):
-                db_record["indexers"].append("BDENF")
-                db_record["lilacsUpdatedAt"] = lilacs_data.get("updated_at")
-            if latindex_data.get("latindex"):
-                db_record["indexers"].append("LATINDEX")
-                db_record["latindexUpdatedAt"] = latindex_data.get("updated_at")
-            if citescore_result.get("citeScore") is not None:
-                db_record["indexers"].append("SCOPUS")
-
-            with _db_lock:
-                db[canonical] = db_record
-                _issn_index[normalized] = canonical
-            cache.save_discovery(canonical, db_record)
-
-    if not db_record:
-        unavailable_count = len(warnings)
-        data_status = "error" if unavailable_count == 4 else "partial" if unavailable_count else "complete"
-        if data_status == "error":
-            justification = "Não foi possível concluir a consulta porque as fontes externas estão indisponíveis. Tente novamente mais tarde."
-        elif data_status == "partial":
-            justification = "ISSN não localizado nas fontes disponíveis; uma ou mais bases não puderam ser consultadas."
-        else:
-            justification = "ISSN não encontrado na base local nem nas fontes externas consultadas."
-        return {
-            "issn": normalized,
-            "title": "Consulta não concluída" if data_status == "error" else "Periódico Não Identificado na Base",
-            "area": "Outras Áreas",
-            "jcr": None,
-            "citeScore": None,
-            "indexers": [],
-            "metrics": {"cuiden": None},
-            "classification": {
-                "estrato": "NC",
-                "justification": justification,
-            },
-            "data_status": data_status,
-            "warnings": warnings,
-            "scieloUpdatedAt": None,
-            "lilacsUpdatedAt": None,
-            "latindexUpdatedAt": None,
-        }
-
-    local_indexers = [idx.upper() for idx in (db_record.get("indexers") or [])]
-    need_scielo = "scielo" not in checked_sources and "SCIELO" not in local_indexers and "REVENF" not in local_indexers
-    need_lilacs = "lilacs" not in checked_sources and "LILACS" not in local_indexers and "BDENF" not in local_indexers
-    need_latindex = "latindex" not in checked_sources and "LATINDEX" not in local_indexers
-
-    if need_scielo or need_lilacs or need_latindex:
-        tasks = []
-        if need_scielo:
-            tasks.append(_fetch_scielo_wrapper(normalized, http_client))
-        if need_lilacs:
-            tasks.append(_fetch_lilacs_wrapper(normalized, http_client))
-        if need_latindex:
-            tasks.append(_fetch_latindex_wrapper(normalized, http_client))
-
-        if tasks:
-            results = await _gather(*tasks)
-            with _db_lock:
-                for res in results:
-                    data = res.get("data", {})
-                    warning = _service_warning(res.get("type", "Fonte externa").title(), data)
-                    if warning:
-                        warnings.append(warning)
-                    _merge_indexer_result(db_record, canonical, res)
-
-    # Buscar CiteScore fora do lock (I/O), aplicar mutação dentro do lock
-    need_citescore = db_record.get("citeScore") is None
-    if need_citescore and citescore_result is None:
-        citescore_result = await fetch_citescore_result(normalized, http_client)
-        warning = _service_warning("Elsevier", citescore_result)
+        cs_res = await fetch_citescore_result(normalized, http_client)
+        warning = _service_warning("Elsevier", cs_res)
         if warning:
             warnings.append(warning)
-    api_cs = citescore_result.get("citeScore") if citescore_result else None
-
-    with _db_lock:
-        if need_citescore and api_cs is not None:
-            db_record["citeScore"] = api_cs
-
-        # Garante que 'SCOPUS' conste na lista de indexadores caso possua CiteScore
-        indexers = list(db_record.get("indexers") or [])
-        if db_record.get("citeScore") is not None:
-            if "SCOPUS" not in [idx.upper() for idx in indexers]:
-                indexers.append("SCOPUS")
-                db_record["indexers"] = indexers
-
-        # Persistir CiteScore no cache de discoveries para sobreviver a restarts
-        discoveries = cache.get_discoveries()
-        if canonical in discoveries:
-            discoveries[canonical]["citeScore"] = db_record.get("citeScore")
-            discoveries[canonical]["jcr"] = db_record.get("jcr")
-            discoveries[canonical]["indexers"] = list(db_record.get("indexers") or [])
-            cache.save_json_cache(
-                os.path.join(PROJECT_ROOT, "data", "runtime_discoveries.json"),
-                discoveries
+            status = cs_res.get("status")
+            data_status = "error" if status == "error" else "partial"
+            msg = (
+                "Não foi possível concluir a consulta porque a API Elsevier está indisponível."
+                if data_status == "error"
+                else "ISSN ausente da base local e não foi possível consultar a API Elsevier (chave ausente)."
             )
+            return {
+                "issn": normalized,
+                "eissn": None,
+                "title": "Consulta não concluída" if data_status == "error" else "Periódico não verificado na Scopus",
+                "area": "Nutrição",
+                "jif": None,
+                "jif_percentile": None,
+                "citescore": None,
+                "citescore_percentile": None,
+                "max_percentile": None,
+                "jcr": None,
+                "citeScore": None,
+                "indexers": [],
+                "classification": {
+                    "estrato": "NC",
+                    "justification": msg,
+                    "selected_metric": "none",
+                    "winning_percentile": None,
+                    "interval_label": None,
+                    "all_candidates": [],
+                },
+                "data_status": data_status,
+                "warnings": warnings,
+                "jcr_source": None,
+                "citescore_source": None,
+            }
+
+        if cs_res.get("found_in_scopus"):
+            citescore_from_api = True
+            new_record = {
+                "title": cs_res.get("title") or "Periódico identificado na Scopus (Elsevier)",
+                "issn": cs_res.get("issn") or normalized,
+                "eissn": cs_res.get("eissn") if cs_res.get("eissn") != (cs_res.get("issn") or normalized) else None,
+                "citescore": cs_res.get("citescore"),
+                "citescore_percentile": cs_res.get("citescore_percentile"),
+                "citescore_category": cs_res.get("citescore_category"),
+                "jif": None,
+                "jif_percentile": None,
+                "jif_category": None,
+            }
+            canonical_key = new_record["issn"] or normalized
+            with _db_lock:
+                db[canonical_key] = new_record
+                _issn_index[normalized] = canonical_key
+                if new_record["issn"]:
+                    _issn_index[new_record["issn"]] = canonical_key
+                if new_record["eissn"]:
+                    _issn_index[new_record["eissn"]] = canonical_key
+            cache.save_discovery(canonical_key, new_record)
+            classification = engine.classify_journal(new_record)
+            return _build_response(normalized, new_record, classification, warnings, "complete", citescore_from_api=True)
+
+        # Não está no journals.json local nem na Scopus (404 confirmado) → sem JIF e sem CiteScore → Estrato C
+        unindexed_record = {
+            "title": f"Periódico ({normalized}) — sem registro em JCR/Scopus",
+            "issn": normalized,
+            "eissn": None,
+            "citescore": None,
+            "citescore_percentile": None,
+            "jif": None,
+            "jif_percentile": None,
+        }
+        classification = engine.classify_journal(unindexed_record)
+        return _build_response(normalized, unindexed_record, classification, warnings, "complete", citescore_from_api=False)
+
+    # Caso 2: Periódico existe na base local, mas está sem percentil de CiteScore → tenta complementar via API Elsevier
+    if db_record.get("citescore_percentile") is None:
+        cs_res = await fetch_citescore_result(normalized, http_client)
+        warning = _service_warning("Elsevier", cs_res)
+        if warning:
+            warnings.append(warning)
+        elif cs_res.get("citescore") is not None or cs_res.get("citescore_percentile") is not None:
+            citescore_from_api = True
+            with _db_lock:
+                if cs_res.get("citescore") is not None:
+                    db_record["citescore"] = cs_res["citescore"]
+                if cs_res.get("citescore_percentile") is not None:
+                    db_record["citescore_percentile"] = cs_res["citescore_percentile"]
+                if cs_res.get("citescore_category"):
+                    db_record["citescore_category"] = cs_res["citescore_category"]
 
     classification = engine.classify_journal(db_record)
-
-    # Determinar fonte dos dados
-    jcr_val = db_record.get("jcr")
-    cs_val = db_record.get("citeScore")
-
-    return {
-        "issn": normalized,
-        "title": db_record.get("title", "Sem Título"),
-        "area": db_record.get("area", "Outras Áreas"),
-        "jcr": jcr_val,
-        "citeScore": cs_val,
-        "indexers": indexers,
-        "metrics": db_record.get("metrics") or {"cuiden": None},
-        "classification": classification,
-        "data_status": "partial" if warnings else "complete",
-        "warnings": warnings,
-        "scieloUpdatedAt": db_record.get("scieloUpdatedAt"),
-        "lilacsUpdatedAt": db_record.get("lilacsUpdatedAt"),
-        "latindexUpdatedAt": db_record.get("latindexUpdatedAt"),
-        "jcr_source": "JCR (base local)" if jcr_val is not None else None,
-        "citescore_source": "Elsevier API" if cs_val is not None else None,
-    }
-
-
-async def _fetch_all_indexers(issn: str, http_client: httpx.AsyncClient) -> tuple:
-    return await _gather(
-        fetch_scielo(issn, http_client),
-        fetch_lilacs(issn, http_client),
-        fetch_latindex(issn, http_client),
-    )
-
-
-async def _gather(*coros) -> list:
-    return list(await asyncio.gather(*coros))
-
-
-async def _fetch_scielo_wrapper(issn: str, http_client: httpx.AsyncClient) -> dict:
-    data = await fetch_scielo(issn, http_client)
-    return {"type": "scielo", "data": data}
-
-
-async def _fetch_lilacs_wrapper(issn: str, http_client: httpx.AsyncClient) -> dict:
-    data = await fetch_lilacs(issn, http_client)
-    return {"type": "lilacs", "data": data}
-
-
-async def _fetch_latindex_wrapper(issn: str, http_client: httpx.AsyncClient) -> dict:
-    data = await fetch_latindex(issn, http_client)
-    return {"type": "latindex", "data": data}
-
-
-def _merge_indexer_result(db_record: dict, issn: str, result: dict):
-    res_type = result.get("type")
-    data = result.get("data", {})
-
-    # Coletar títulos alternativos (variants) — Fase 2c
-    alt_title = data.get("title")
-    if alt_title and alt_title != db_record.get("title"):
-        variants = set(db_record.get("variants") or [])
-        variants.add(alt_title)
-        # Adiciona também versão normalizada como alias automático
-        if len(variants) > 0:
-            db_record["_variants_raw"] = list(variants)
-            # Re-indexa as variantes no índice invertido incrementalmente
-            norm_title = _normalize_text(alt_title)
-            for token in norm_title.split():
-                if len(token) >= 3:
-                    if token not in _title_index:
-                        _title_index[token] = []
-                    if issn not in _title_index[token]:
-                        _title_index[token].append(issn)
-
-    if res_type == "scielo" and data.get("scielo"):
-        if "indexers" not in db_record or db_record["indexers"] is None:
-            db_record["indexers"] = []
-        if "SCIELO" not in db_record["indexers"]:
-            db_record["indexers"].append("SCIELO")
-        db_record["scieloUpdatedAt"] = data.get("updated_at")
-        if data.get("revenf") and "RevEnf" not in db_record["indexers"]:
-            db_record["indexers"].append("RevEnf")
-            db_record["area"] = "Enfermagem"
-
-    elif res_type == "lilacs" and (data.get("lilacs") or data.get("bdenf")):
-        if "indexers" not in db_record or db_record["indexers"] is None:
-            db_record["indexers"] = []
-        if data.get("lilacs") and "LILACS" not in db_record["indexers"]:
-            db_record["indexers"].append("LILACS")
-        if data.get("bdenf") and "BDENF" not in db_record["indexers"]:
-            db_record["indexers"].append("BDENF")
-            db_record["area"] = "Enfermagem"
-        db_record["lilacsUpdatedAt"] = data.get("updated_at")
-
-    elif res_type == "latindex" and data.get("latindex"):
-        if "indexers" not in db_record or db_record["indexers"] is None:
-            db_record["indexers"] = []
-        if "LATINDEX" not in db_record["indexers"]:
-            db_record["indexers"].append("LATINDEX")
-        db_record["latindexUpdatedAt"] = data.get("updated_at")
+    data_status = "partial" if warnings else "complete"
+    return _build_response(normalized, db_record, classification, warnings, data_status, citescore_from_api=citescore_from_api)
 
 
 def search_by_name(query: str) -> list[dict]:
@@ -1040,6 +930,18 @@ def search_by_name(query: str) -> list[dict]:
         return []
 
     query_norm = _normalize_text(query_lower)
+    alias_results: list[dict] = []
+    if query_norm in _server_aliases:
+        alias_issn = resolve_issn(_server_aliases[query_norm]) or _server_aliases[query_norm]
+        alias_rec = db.get(alias_issn)
+        if alias_rec:
+            alias_results.append({
+                "issn": alias_issn,
+                "title": alias_rec.get("title", query.strip()),
+                "area": "Nutrição",
+                "source": "alias",
+            })
+
     tokens = [t for t in query_norm.split() if len(t) >= 3]
     
     if not tokens:
@@ -1051,11 +953,12 @@ def search_by_name(query: str) -> list[dict]:
                 results.append({
                     "issn": issn,
                     "title": title,
-                    "area": record.get("area", "Outras Áreas"),
+                    "area": "Nutrição",
                     "source": "local",
                 })
         results.sort(key=lambda item: (_normalize_text(item["title"]), item["issn"]))
-        return results[:50]
+        seen = {r["issn"] for r in alias_results}
+        return alias_results + [r for r in results[:50] if r["issn"] not in seen]
 
     matched_issns = None
     for token in tokens:
@@ -1077,7 +980,9 @@ def search_by_name(query: str) -> list[dict]:
             break
             
     if not matched_issns:
-        return _fuzzy_match_name(query_norm, get_db_summary())
+        fuzzy = _fuzzy_match_name(query_norm, get_db_summary())
+        seen = {r["issn"] for r in alias_results}
+        return alias_results + [r for r in fuzzy if r["issn"] not in seen]
         
     results = []
     for issn in matched_issns:
@@ -1085,7 +990,7 @@ def search_by_name(query: str) -> list[dict]:
         results.append({
             "issn": issn,
             "title": record.get("title", ""),
-            "area": record.get("area", "Outras Áreas"),
+            "area": "Nutrição",
             "source": "local",
         })
 
@@ -1103,6 +1008,9 @@ def search_by_name(query: str) -> list[dict]:
             if fr["issn"] not in seen:
                 limited.append(fr)
                 seen.add(fr["issn"])
+    if alias_results:
+        seen_alias = {r["issn"] for r in alias_results}
+        limited = alias_results + [r for r in limited if r["issn"] not in seen_alias]
     return limited
 # ─── Parser Lattes + Matching engine (Fase 1) ───────────────────────
 # Portado de js/lattesParser.js para Python. Pipeline idêntico:

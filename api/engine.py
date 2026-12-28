@@ -1,165 +1,184 @@
+"""Engine de Classificação Qualis CAPES — Área de Nutrição (2025–2028).
+
+Função pura: classify_journal(journal_dict) → dict
+
+Regra de Nutrição (Procedimento 1):
+1. Obter os percentis disponíveis de CiteScore (Scopus) e JIF (JCR/WoS).
+2. Quando ambos estiverem disponíveis, selecionar o MAIOR percentil.
+3. Enquadrar o maior percentil nos intervalos de A1 a A8.
+4. Quando o periódico não possuir nem CiteScore nem JIF, atribuir estrato C.
 """
-Engine de Classificação Qualis CAPES.
 
-Função pura: classifyJournal(journal_dict) → {estrato, justification}
-
-REGRA FUNDAMENTAL: Avaliar TODOS os critérios disponíveis (JCR, CiteScore,
-indexadores) e retornar o MAIOR estrato possível ("regra do melhor caso").
-"""
-
-# Ordem dos estratos do maior para o menor
-ESTRATO_ORDER = ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "NC"]
-
-def _best(candidates: list[tuple[str, str]]) -> dict:
-    """Retorna o melhor estrato dentre os candidatos coletados.
-    
-    Cada candidato é uma tupla (estrato, justificativa).
-    Retorna o de maior prioridade conforme ESTRATO_ORDER.
-    """
-    if not candidates:
-        return {"estrato": "NC", "justification": "Não classificada nas bases de referência CAPES."}
-
-    best_idx = len(ESTRATO_ORDER) - 1
-    best_just = ""
-    for estrato, justification in candidates:
-        idx = ESTRATO_ORDER.index(estrato) if estrato in ESTRATO_ORDER else len(ESTRATO_ORDER) - 1
-        if idx < best_idx:
-            best_idx = idx
-            best_just = justification
-
-    formatted_candidates = [{"estrato": c[0], "reason": c[1]} for c in candidates]
-    
-    return {
-        "estrato": ESTRATO_ORDER[best_idx], 
-        "justification": best_just,
-        "all_candidates": formatted_candidates
-    }
+from .classification_config import (
+    ESTRATO_ORDER,
+    NO_INDICATOR_ESTRATO,
+    PERCENTILE_INTERVALS,
+)
 
 
-def classify_journal(journal: dict) -> dict:
+def _as_number(val) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    return None
+
+
+def _fmt_pct(val: float) -> str:
+    return f"{val:.1f}".replace(".", ",") + "%"
+
+
+def _fmt_num(val: float | None, decimals: int = 1) -> str:
+    if val is None:
+        return "N/D"
+    return f"{val:.{decimals}f}"
+
+
+def get_estrato_for_percentile(percentile: float) -> tuple[str, str]:
+    """Retorna (estrato, rotulo_intervalo) correspondente a um percentil [0, 100]."""
+    pct = max(0.0, min(100.0, float(percentile)))
+    for estrato, lower, upper, label in PERCENTILE_INTERVALS:
+        if estrato == "A1":
+            if lower <= pct <= upper:
+                return estrato, label
+        else:
+            if lower <= pct < upper:
+                return estrato, label
+    return NO_INDICATOR_ESTRATO, "Sem faixa de percentil"
+
+
+def classify_journal(journal: dict | None) -> dict:
+    """Classifica um periódico pelas regras de Nutrição (JIF + CiteScore por maior percentil)."""
     if not journal:
-        return {"estrato": "NC", "justification": "Periódico não cadastrado na base de referência."}
+        return {
+            "estrato": "NC",
+            "justification": "Periódico não identificado.",
+            "selected_metric": "none",
+            "winning_percentile": None,
+            "interval_label": None,
+            "all_candidates": [],
+        }
 
-    area = journal.get("area", "Outras Áreas")
-    jcr = journal.get("jcr") if isinstance(journal.get("jcr"), (int, float)) else None
-    citeScore = journal.get("citeScore") if isinstance(journal.get("citeScore"), (int, float)) else None
-    indexers_raw = journal.get("indexers") or []
-    indexers = [idx.strip().upper() for idx in indexers_raw]
-    cuiden_raw = journal.get("metrics", {}) if isinstance(journal.get("metrics"), dict) else {}
-    cuiden = cuiden_raw.get("cuiden") if isinstance(cuiden_raw.get("cuiden"), (int, float)) else None
+    citescore = _as_number(journal.get("citescore"))
+    if citescore is None:
+        citescore = _as_number(journal.get("citeScore"))
 
-    has_indexer = lambda name: name.upper() in indexers
+    cs_pct = _as_number(journal.get("citescore_percentile"))
+    cs_cat = journal.get("citescore_category")
 
-    # Coletar TODOS os estratos possíveis de TODOS os critérios
-    candidates: list[tuple[str, str]] = []
+    jif = _as_number(journal.get("jif"))
+    if jif is None:
+        jif = _as_number(journal.get("jcr"))
 
-    if area == "Enfermagem":
-        _collect_enfermagem(candidates, jcr, citeScore, has_indexer, cuiden)
+    jif_pct = _as_number(journal.get("jif_percentile"))
+    if jif_pct is None:
+        jif_pct = _as_number(journal.get("jcr_percentile"))
+    jif_cat = journal.get("jif_category")
+
+    candidates: list[dict] = []
+
+    if cs_pct is not None:
+        cs_estrato, cs_band = get_estrato_for_percentile(cs_pct)
+        cs_cat_note = f" [{cs_cat}]" if cs_cat else ""
+        cs_val_note = f"CiteScore {_fmt_num(citescore, 1)}" if citescore is not None else "CiteScore"
+        candidates.append({
+            "metric": "citescore",
+            "metric_label": "CiteScore (Scopus)",
+            "value": citescore,
+            "percentile": cs_pct,
+            "category": cs_cat,
+            "estrato": cs_estrato,
+            "interval_label": cs_band,
+            "reason": f"{cs_val_note} — Percentil {_fmt_pct(cs_pct)}{cs_cat_note} (faixa {cs_band} → {cs_estrato})",
+        })
+
+    if jif_pct is not None:
+        jif_estrato, jif_band = get_estrato_for_percentile(jif_pct)
+        jif_cat_note = f" [{jif_cat}]" if jif_cat else ""
+        jif_val_note = f"JIF {_fmt_num(jif, 1)}" if jif is not None else "JIF"
+        candidates.append({
+            "metric": "jif",
+            "metric_label": "JIF (JCR)",
+            "value": jif,
+            "percentile": jif_pct,
+            "category": jif_cat,
+            "estrato": jif_estrato,
+            "interval_label": jif_band,
+            "reason": f"{jif_val_note} — Percentil {_fmt_pct(jif_pct)}{jif_cat_note} (faixa {jif_band} → {jif_estrato})",
+        })
+
+    # Caso sem percentil de CiteScore e sem percentil de JIF → Estrato C
+    if not candidates:
+        return {
+            "estrato": NO_INDICATOR_ESTRATO,
+            "justification": (
+                "Periódico sem CiteScore (Scopus) e sem JIF (JCR/Web of Science). "
+                f"Atribuído estrato {NO_INDICATOR_ESTRATO} conforme critério da área de Nutrição."
+            ),
+            "selected_metric": "none",
+            "winning_percentile": None,
+            "interval_label": "Sem JIF / CiteScore",
+            "all_candidates": [],
+        }
+
+    # Seleciona o maior percentil disponível
+    if len(candidates) == 2:
+        cs_cand, jif_cand = candidates[0], candidates[1]
+        if cs_cand["percentile"] > jif_cand["percentile"]:
+            winner, runner_up = cs_cand, jif_cand
+            selected_metric = "citescore"
+            justification = (
+                f"Maior percentil: CiteScore {_fmt_pct(winner['percentile'])} "
+                f"(CiteScore {_fmt_num(citescore, 1)}) superou JIF {_fmt_pct(runner_up['percentile'])} "
+                f"(JIF {_fmt_num(jif, 1)}). Enquadrado na faixa {winner['interval_label']} → {winner['estrato']}."
+            )
+        elif jif_cand["percentile"] > cs_cand["percentile"]:
+            winner, runner_up = jif_cand, cs_cand
+            selected_metric = "jif"
+            justification = (
+                f"Maior percentil: JIF {_fmt_pct(winner['percentile'])} "
+                f"(JIF {_fmt_num(jif, 1)}) superou CiteScore {_fmt_pct(runner_up['percentile'])} "
+                f"(CiteScore {_fmt_num(citescore, 1)}). Enquadrado na faixa {winner['interval_label']} → {winner['estrato']}."
+            )
+        else:
+            winner = cs_cand
+            selected_metric = "tie"
+            justification = (
+                f"Empate no maior percentil ({_fmt_pct(winner['percentile'])}) entre "
+                f"CiteScore ({_fmt_num(citescore, 1)}) e JIF ({_fmt_num(jif, 1)}). "
+                f"Enquadrado na faixa {winner['interval_label']} → {winner['estrato']}."
+            )
     else:
-        _collect_outras_areas(candidates, jcr, citeScore, has_indexer)
+        winner = candidates[0]
+        selected_metric = winner["metric"]
+        if selected_metric == "citescore":
+            justification = (
+                f"Classificado pelo CiteScore ({_fmt_num(citescore, 1)}) com percentil "
+                f"{_fmt_pct(winner['percentile'])} (JIF indisponível). "
+                f"Enquadrado na faixa {winner['interval_label']} → {winner['estrato']}."
+            )
+        else:
+            justification = (
+                f"Classificado pelo JIF ({_fmt_num(jif, 1)}) com percentil "
+                f"{_fmt_pct(winner['percentile'])} (CiteScore indisponível). "
+                f"Enquadrado na faixa {winner['interval_label']} → {winner['estrato']}."
+            )
 
-    return _best(candidates)
-
-
-def _collect_enfermagem(candidates, jcr, citeScore, has_indexer, cuiden):
-    """Coleta TODOS os estratos possíveis para a área de Enfermagem."""
-
-    # === A1 ===
-    if jcr is not None and jcr >= 1.8:
-        candidates.append(("A1", f"JCR = {jcr:.2f} (>= 1.8) — Fonte: Base local"))
-    if citeScore is not None and citeScore >= 2.9:
-        candidates.append(("A1", f"CiteScore = {citeScore:.2f} (>= 2.9) — Fonte: API Elsevier"))
-
-    # === A2 ===
-    if jcr is not None and 1.1 <= jcr < 1.8:
-        candidates.append(("A2", f"JCR = {jcr:.2f} (entre 1.1 e 1.8) — Fonte: Base local"))
-    if citeScore is not None and 1.8 <= citeScore < 2.9:
-        candidates.append(("A2", f"CiteScore = {citeScore:.2f} (entre 1.8 e 2.9) — Fonte: API Elsevier"))
-
-    # === A3 ===
-    if jcr is not None and 0.6 <= jcr < 1.1:
-        candidates.append(("A3", f"JCR = {jcr:.2f} (entre 0.6 e 1.1) — Fonte: Base local"))
-    if citeScore is not None and 0.7 <= citeScore < 1.8:
-        candidates.append(("A3", f"CiteScore = {citeScore:.2f} (entre 0.7 e 1.8) — Fonte: API Elsevier"))
-    if has_indexer("MEDLINE"):
-        candidates.append(("A3", "Indexado no MEDLINE — Fonte: Base local"))
-
-    # === A4 ===
-    if jcr is not None and 0.1 <= jcr < 0.6:
-        candidates.append(("A4", f"JCR = {jcr:.2f} (entre 0.1 e 0.6) — Fonte: Base local"))
-    if citeScore is not None and 0.1 <= citeScore < 0.7:
-        candidates.append(("A4", f"CiteScore = {citeScore:.2f} (entre 0.1 e 0.7) — Fonte: API Elsevier"))
-    if has_indexer("SCIELO"):
-        candidates.append(("A4", "Indexado no SCIELO — Fonte: API SciELO"))
-    if has_indexer("REVENF"):
-        candidates.append(("A4", "Indexado no RevEnf — Fonte: API SciELO"))
-
-    # === A5 ===
-    if has_indexer("LILACS"):
-        candidates.append(("A5", "Indexado no LILACS — Fonte: API BVS/LILACS"))
-    if has_indexer("BDENF"):
-        candidates.append(("A5", "Indexado no BDENF — Fonte: API BVS/LILACS"))
-
-    # === A6 ===
-    if (has_indexer("RIC/CUIDEN") or has_indexer("CUIDEN")) and cuiden is not None and cuiden >= 1.5:
-        candidates.append(("A6", f"Indexado no RIC/CUIDEN com índice = {cuiden:.2f} (>= 1.5) — Fonte: Base local"))
-
-    # === A7 ===
-    if has_indexer("CINAHL"):
-        candidates.append(("A7", "Indexado no CINAHL"))
-    if (has_indexer("RIC/CUIDEN") or has_indexer("CUIDEN")) and cuiden is not None and 0.1 <= cuiden <= 1.4:
-        candidates.append(("A7", f"Indexado no RIC/CUIDEN com índice = {cuiden:.2f} (entre 0.1 e 1.4)"))
-
-    # === A8 ===
-    if has_indexer("LATINDEX"):
-        candidates.append(("A8", "Indexado no Latindex"))
-
-
-def _collect_outras_areas(candidates, jcr, citeScore, has_indexer):
-    """Coleta TODOS os estratos possíveis para Outras Áreas."""
-
-    # === A1 ===
-    if jcr is not None and jcr >= 5.0:
-        candidates.append(("A1", f"JCR = {jcr:.2f} (>= 5.0) — Fonte: Base local"))
-    if citeScore is not None and citeScore >= 5.0:
-        candidates.append(("A1", f"CiteScore = {citeScore:.2f} (>= 5.0) — Fonte: API Elsevier"))
-
-    # === A2 ===
-    if jcr is not None and 4.0 <= jcr < 5.0:
-        candidates.append(("A2", f"JCR = {jcr:.2f} (entre 4.0 e 5.0) — Fonte: Base local"))
-    if citeScore is not None and 4.0 <= citeScore < 5.0:
-        candidates.append(("A2", f"CiteScore = {citeScore:.2f} (entre 4.0 e 5.0) — Fonte: API Elsevier"))
-
-    # === A3 ===
-    if jcr is not None and 3.0 <= jcr < 4.0:
-        candidates.append(("A3", f"JCR = {jcr:.2f} (entre 3.0 e 4.0) — Fonte: Base local"))
-    if citeScore is not None and 3.0 <= citeScore < 4.0:
-        candidates.append(("A3", f"CiteScore = {citeScore:.2f} (entre 3.0 e 4.0) — Fonte: API Elsevier"))
-
-    # === A4 ===
-    if jcr is not None and 2.0 <= jcr < 3.0:
-        candidates.append(("A4", f"JCR = {jcr:.2f} (entre 2.0 e 3.0) — Fonte: Base local"))
-    if citeScore is not None and 2.0 <= citeScore < 3.0:
-        candidates.append(("A4", f"CiteScore = {citeScore:.2f} (entre 2.0 e 3.0) — Fonte: API Elsevier"))
-
-    # === A5 ===
-    if jcr is not None and 1.0 <= jcr < 2.0:
-        candidates.append(("A5", f"JCR = {jcr:.2f} (entre 1.0 e 2.0) — Fonte: Base local"))
-    if citeScore is not None and 0.1 <= citeScore < 2.0:
-        candidates.append(("A5", f"CiteScore = {citeScore:.2f} (entre 0.1 e 2.0) — Fonte: API Elsevier"))
-    if has_indexer("MEDLINE"):
-        candidates.append(("A5", "Indexado no MEDLINE — Fonte: Base local"))
-
-    # === A6 ===
-    if jcr is not None and 0.1 <= jcr < 1.0:
-        candidates.append(("A6", f"JCR = {jcr:.2f} (entre 0.1 e 1.0) — Fonte: Base local"))
-    if has_indexer("SCIELO"):
-        candidates.append(("A6", "Indexado no SCIELO — Fonte: API SciELO"))
-
-    # === A7 ===
-    if has_indexer("LILACS"):
-        candidates.append(("A7", "Indexado no LILACS — Fonte: API BVS/LILACS"))
-
-    # === A8 ===
-    if has_indexer("LATINDEX"):
-        candidates.append(("A8", "Indexado no Latindex — Fonte: API Latindex"))
+    return {
+        "estrato": winner["estrato"],
+        "justification": justification,
+        "selected_metric": selected_metric,
+        "winning_percentile": winner["percentile"],
+        "interval_label": winner["interval_label"],
+        "all_candidates": [
+            {
+                "estrato": c["estrato"],
+                "metric": c["metric"],
+                "value": c["value"],
+                "percentile": c["percentile"],
+                "interval_label": c["interval_label"],
+                "reason": c["reason"],
+            }
+            for c in candidates
+        ],
+    }

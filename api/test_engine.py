@@ -1,212 +1,250 @@
 import unittest
-from .engine import classify_journal
+
+from .engine import classify_journal, get_estrato_for_percentile
+from .enricher import parse_elsevier_citescore_payload
 
 
-class TestQualisEngine(unittest.TestCase):
+class TestNutricaoEngine(unittest.TestCase):
 
-    # === CENÁRIOS DE ENFERMAGEM ===
+    # === 1. Ambos os indicadores (seleção do maior percentil) ===
 
-    def test_enfermagem_a1_jcr(self):
-        journal = {"area": "Enfermagem", "jcr": 1.8, "citeScore": None, "indexers": []}
+    def test_both_metrics_citescore_higher(self):
+        journal = {
+            "title": "Clinical Nutrition",
+            "citescore": 13.9,
+            "citescore_percentile": 96.0,
+            "jif": 7.9,
+            "jif_percentile": 84.0,
+        }
         result = classify_journal(journal)
         self.assertEqual(result["estrato"], "A1")
-
-    def test_enfermagem_a1_citescore(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": 2.9, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A1")
-
-    def test_enfermagem_a2_jcr(self):
-        journal = {"area": "Enfermagem", "jcr": 1.5, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A2")
-
-    def test_enfermagem_a2_citescore(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": 2.2, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A2")
-
-    def test_enfermagem_a3_jcr(self):
-        journal = {"area": "Enfermagem", "jcr": 0.8, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A3")
-
-    def test_enfermagem_a3_citescore(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": 1.2, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A3")
-
-    def test_enfermagem_a3_medline(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["MEDLINE"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A3")
-
-    def test_enfermagem_a4_jcr(self):
-        journal = {"area": "Enfermagem", "jcr": 0.3, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A4")
-
-    def test_enfermagem_a4_citescore(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": 0.4, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A4")
-
-    def test_enfermagem_a4_scielo(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["SCIELO"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A4")
-
-    def test_enfermagem_a4_revenf(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["RevEnf"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A4")
-
-    def test_enfermagem_a5_lilacs(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["LILACS"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A5")
-
-    def test_enfermagem_a5_bdenf(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["BDENF"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A5")
-
-    def test_enfermagem_a6_cuiden(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["RIC/CUIDEN"], "metrics": {"cuiden": 1.5}}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A6")
-
-    def test_enfermagem_a7_cuiden_low(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["RIC/CUIDEN"], "metrics": {"cuiden": 1.4}}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A7")
-
-    def test_enfermagem_a7_cinahl(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["CINAHL"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A7")
-
-    def test_enfermagem_a8_latindex(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["Latindex"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A8")
-
-    def test_enfermagem_nc(self):
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "NC")
-
-    # === CENÁRIOS DE OUTRAS ÁREAS ===
-
-    def test_outras_a1_jcr(self):
-        journal = {"area": "Outras Áreas", "jcr": 5.2, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A1")
-
-    def test_outras_a1_citescore(self):
-        journal = {"area": "Outras Áreas", "jcr": None, "citeScore": 5.0, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A1")
-
-    def test_outras_a2_jcr(self):
-        journal = {"area": "Outras Áreas", "jcr": 4.5, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A2")
-
-    def test_outras_a3_jcr(self):
-        journal = {"area": "Outras Áreas", "jcr": 3.2, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A3")
-
-    def test_outras_a4_jcr(self):
-        journal = {"area": "Outras Áreas", "jcr": 2.0, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A4")
-
-    def test_outras_a5_jcr(self):
-        journal = {"area": "Outras Áreas", "jcr": 1.1, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A5")
-
-    def test_outras_a5_medline(self):
-        journal = {"area": "Outras Áreas", "jcr": None, "citeScore": None, "indexers": ["MEDLINE"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A5")
-
-    def test_outras_a6_jcr(self):
-        journal = {"area": "Outras Áreas", "jcr": 0.5, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A6")
-
-    def test_outras_a6_scielo(self):
-        journal = {"area": "Outras Áreas", "jcr": None, "citeScore": None, "indexers": ["SCIELO"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A6")
-
-    def test_outras_a7_lilacs(self):
-        journal = {"area": "Outras Áreas", "jcr": None, "citeScore": None, "indexers": ["LILACS"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A7")
-
-    def test_outras_a8_latindex(self):
-        journal = {"area": "Outras Áreas", "jcr": None, "citeScore": None, "indexers": ["Latindex"]}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A8")
-
-    def test_outras_nc(self):
-        journal = {"area": "Outras Áreas", "jcr": None, "citeScore": None, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "NC")
-
-    # === CENÁRIOS RC-8: REGRA DO MELHOR CASO (JCR vs CiteScore) ===
-
-    def test_rc8_enfermagem_citescore_melhor_que_jcr(self):
-        """Bug RC-8: JCR=0.7 (A3) mas CiteScore=2.5 (A2) → deve retornar A2."""
-        journal = {"area": "Enfermagem", "jcr": 0.7, "citeScore": 2.5, "indexers": []}
-        result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A2")
+        self.assertEqual(result["selected_metric"], "citescore")
+        self.assertEqual(result["winning_percentile"], 96.0)
         self.assertIn("CiteScore", result["justification"])
+        self.assertEqual(len(result["all_candidates"]), 2)
 
-    def test_rc8_enfermagem_jcr_melhor_que_citescore(self):
-        """JCR=1.9 (A1) e CiteScore=2.0 (A2) → deve retornar A1."""
-        journal = {"area": "Enfermagem", "jcr": 1.9, "citeScore": 2.0, "indexers": []}
+    def test_both_metrics_jif_higher(self):
+        journal = {
+            "title": "Nutrition Journal Sample",
+            "citescore": 3.1,
+            "citescore_percentile": 58.0,
+            "jif": 5.8,
+            "jif_percentile": 83.8,
+        }
         result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A1")
-        self.assertIn("JCR", result["justification"])
+        self.assertEqual(result["estrato"], "A2")
+        self.assertEqual(result["selected_metric"], "jif")
+        self.assertEqual(result["winning_percentile"], 83.8)
+        self.assertIn("JIF", result["justification"])
 
-    def test_rc8_outras_citescore_melhor_que_jcr(self):
-        """Outras: JCR=2.5 (A4) mas CiteScore=5.0 (A1) → deve retornar A1."""
-        journal = {"area": "Outras Áreas", "jcr": 2.5, "citeScore": 5.0, "indexers": []}
+    def test_both_metrics_tie(self):
+        journal = {
+            "citescore": 6.0,
+            "citescore_percentile": 75.0,
+            "jif": 4.2,
+            "jif_percentile": 75.0,
+        }
         result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A1")
-        self.assertIn("CiteScore", result["justification"])
+        self.assertEqual(result["estrato"], "A2")
+        self.assertEqual(result["selected_metric"], "tie")
+        self.assertEqual(result["winning_percentile"], 75.0)
 
-    def test_rc8_enfermagem_indexer_melhor_que_metricas(self):
-        """Enfermagem: JCR=0.3 (A4), CiteScore=0.4 (A4), MEDLINE (A3) → A3."""
-        journal = {"area": "Enfermagem", "jcr": 0.3, "citeScore": 0.4, "indexers": ["MEDLINE"]}
+    # === 2. Apenas um indicador disponível ===
+
+    def test_only_citescore_available(self):
+        journal = {
+            "citescore": 4.5,
+            "citescore_percentile": 64.0,
+            "jif": None,
+            "jif_percentile": None,
+        }
         result = classify_journal(journal)
         self.assertEqual(result["estrato"], "A3")
+        self.assertEqual(result["selected_metric"], "citescore")
+        self.assertIn("JIF indisponível", result["justification"])
 
-    def test_rc8_enfermagem_multiple_indexers_melhor(self):
-        """Enfermagem: LILACS (A5), SCIELO (A4) → deve retornar A4."""
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None, "indexers": ["LILACS", "SCIELO"]}
+    def test_only_jif_available(self):
+        journal = {
+            "citescore": None,
+            "citescore_percentile": None,
+            "jif": 2.1,
+            "jif_percentile": 41.0,
+        }
         result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A4")
+        self.assertEqual(result["estrato"], "A5")
+        self.assertEqual(result["selected_metric"], "jif")
+        self.assertIn("CiteScore indisponível", result["justification"])
 
-    def test_rc8_enfermagem_cuiden_high_plus_latindex(self):
-        """Enfermagem: CUIDEN=2.0 (A6), LATINDEX (A8) → deve retornar A6."""
-        journal = {"area": "Enfermagem", "jcr": None, "citeScore": None,
-                   "indexers": ["RIC/CUIDEN", "LATINDEX"], "metrics": {"cuiden": 2.0}}
+    # === 3. Ausência de ambos os indicadores → Estrato C ===
+
+    def test_no_indicators_returns_estrato_c(self):
+        journal = {
+            "title": "Revista Sem Métrica",
+            "citescore": None,
+            "citescore_percentile": None,
+            "jif": None,
+            "jif_percentile": None,
+        }
         result = classify_journal(journal)
-        self.assertEqual(result["estrato"], "A6")
+        self.assertEqual(result["estrato"], "C")
+        self.assertEqual(result["selected_metric"], "none")
+        self.assertIsNone(result["winning_percentile"])
 
-    def test_none_journal(self):
+    def test_none_journal_returns_nc(self):
         result = classify_journal(None)
         self.assertEqual(result["estrato"], "NC")
 
-    def test_empty_journal(self):
-        result = classify_journal({})
-        self.assertEqual(result["estrato"], "NC")
+    # === 4. Percentis exatamente nos limites entre estratos ===
+
+    def test_exact_percentile_boundaries(self):
+        cases = [
+            (100.0, "A1"),
+            (87.5, "A1"),
+            (87.49, "A2"),
+            (75.0, "A2"),
+            (74.99, "A3"),
+            (62.5, "A3"),
+            (62.49, "A4"),
+            (50.0, "A4"),
+            (49.99, "A5"),
+            (37.5, "A5"),
+            (37.49, "A6"),
+            (25.0, "A6"),
+            (24.99, "A7"),
+            (12.5, "A7"),
+            (12.49, "A8"),
+            (0.0, "A8"),
+        ]
+        for pct, expected in cases:
+            with self.subTest(percentile=pct):
+                estrato, _ = get_estrato_for_percentile(pct)
+                self.assertEqual(estrato, expected)
+
+    # === 5. Múltiplas categorias e filtro de ano Complete no JSON da API Elsevier ===
+
+    def test_parse_elsevier_payload_picks_highest_complete_percentile(self):
+        payload = {
+            "serial-metadata-response": {
+                "entry": [
+                    {
+                        "dc:title": "European Journal of Nutrition",
+                        "prism:issn": "1436-6207",
+                        "prism:eIssn": "1436-6215",
+                        "subject-area": [
+                            {"@code": "2916", "$": "Nutrition and Dietetics"},
+                            {"@code": "2701", "$": "Medicine (miscellaneous)"},
+                        ],
+                        "citeScoreYearInfoList": {
+                            "citeScoreCurrentMetric": "8.1",
+                            "citeScoreCurrentMetricYear": "2025",
+                            "citeScoreYearInfo": [
+                                {
+                                    "@year": "2026",
+                                    "@status": "In-Progress",
+                                    "citeScoreInformationList": [
+                                        {
+                                            "citeScoreInfo": [
+                                                {
+                                                    "docType": "all",
+                                                    "citeScore": "7.8",
+                                                    "citeScoreSubjectRank": [
+                                                        {"subjectCode": "2916", "percentile": "99"}
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ],
+                                },
+                                {
+                                    "@year": "2025",
+                                    "@status": "Complete",
+                                    "citeScoreInformationList": [
+                                        {
+                                            "citeScoreInfo": [
+                                                {
+                                                    "docType": "all",
+                                                    "citeScore": "8.1",
+                                                    "citeScoreSubjectRank": [
+                                                        {"subjectCode": "2916", "percentile": "81"},
+                                                        {"subjectCode": "2701", "percentile": "89"},
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+        parsed = parse_elsevier_citescore_payload(payload, reference_year="2025")
+        self.assertTrue(parsed["found_in_scopus"])
+        self.assertEqual(parsed["citescore"], 8.1)
+        self.assertEqual(parsed["citescore_percentile"], 89.0)
+        self.assertEqual(parsed["citescore_category"], "Medicine (miscellaneous)")
+        self.assertEqual(parsed["citescore_year"], "2025")
+
+    def test_parse_elsevier_payload_respects_custom_reference_year(self):
+        payload = {
+            "serial-metadata-response": {
+                "entry": [
+                    {
+                        "dc:title": "Sample Journal",
+                        "citeScoreYearInfoList": {
+                            "citeScoreCurrentMetric": "9.5",
+                            "citeScoreCurrentMetricYear": "2026",
+                            "citeScoreYearInfo": [
+                                {
+                                    "@year": "2026",
+                                    "@status": "Complete",
+                                    "citeScoreInformationList": [
+                                        {
+                                            "citeScoreInfo": [
+                                                {
+                                                    "docType": "all",
+                                                    "citeScore": "9.5",
+                                                    "citeScoreSubjectRank": [
+                                                        {"subjectCode": "2916", "percentile": "91"}
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ],
+                                },
+                                {
+                                    "@year": "2025",
+                                    "@status": "Complete",
+                                    "citeScoreInformationList": [
+                                        {
+                                            "citeScoreInfo": [
+                                                {
+                                                    "docType": "all",
+                                                    "citeScore": "7.2",
+                                                    "citeScoreSubjectRank": [
+                                                        {"subjectCode": "2916", "percentile": "74"}
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+        parsed_2025 = parse_elsevier_citescore_payload(payload, reference_year="2025")
+        self.assertEqual(parsed_2025["citescore"], 7.2)
+        self.assertEqual(parsed_2025["citescore_percentile"], 74.0)
+        self.assertEqual(parsed_2025["citescore_year"], "2025")
+
+        parsed_latest = parse_elsevier_citescore_payload(payload, reference_year="")
+        self.assertEqual(parsed_latest["citescore"], 9.5)
+        self.assertEqual(parsed_latest["citescore_percentile"], 91.0)
+        self.assertEqual(parsed_latest["citescore_year"], "2026")
 
 
 if __name__ == "__main__":

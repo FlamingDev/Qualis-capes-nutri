@@ -10,9 +10,9 @@ import { parseCSV, processCSVData, generateCSV, downloadFile, parseXLSX } from '
 
 import dom from './dom.js';
 import appState, { addClassifiedItem, clearClassifiedItems, getFilteredItems, restoreResults, setComparisonProfiles, clearComparisonProfiles, restoreComparisonProfiles, isTechnicalError, isNonConclusiveResult } from './state.js';
-import { updateAnalytics } from './charts.js';
-import { renderResultsTable } from './table.js?v=20260801-compact-status';
-import { updateComparisonDashboard } from './compare.js';
+import { updateAnalytics } from './charts.js?v=20261228-ppgn5';
+import { renderResultsTable } from './table.js?v=20261228-ppgn5';
+import { updateComparisonDashboard } from './compare.js?v=20261228-ppgn5';
 import {
   switchTab, switchInputType,
   showLoadingState, hideLoadingState,
@@ -25,7 +25,7 @@ import {
   initAdaptiveIntro,
   initCustomSelects, syncCustomSelects,
   showClassificationInfoModal, closeClassificationInfoModal
-} from './ui.js?v=20260801-editorial-selects';
+} from './ui.js?v=20261228-ppgn5';
 
 // ─── Inicialização ───────────────────────────────────────────────
 
@@ -227,7 +227,6 @@ function setupEventListeners() {
           date: new Date().toISOString(),
           compiledAt: meta.compiled_at || '',
           jcrYear: meta.jcr_year || '',
-          cuidenEdition: meta.cuiden_edition || '',
           totalItems: filtered.length
         };
       }
@@ -589,7 +588,7 @@ async function checkCiteScoreStatus() {
         if (data.database_meta) {
           const parts = [];
           if (data.database_meta.jcr_year) parts.push(`JCR ${data.database_meta.jcr_year}`);
-          if (data.database_meta.cuiden_edition) parts.push(`CUIDEN ${data.database_meta.cuiden_edition}`);
+          parts.push('Scopus CiteScore');
           if (parts.length > 0) {
             const el = dom.dbSourcesInfo;
             if (el) {
@@ -615,7 +614,7 @@ async function checkCircuitsStatus() {
     const openCircuits = Object.entries(circuits)
       .filter(([_, s]) => s.state === 'OPEN')
       .map(([name, s]) => {
-        const label = { scielo: 'SciELO', lilacs: 'LILACS', latindex: 'Latindex', elsevier: 'Elsevier' }[name] || name;
+        const label = { elsevier: 'Elsevier' }[name] || name;
         return `${label} (${s.cooldown_remaining}s)`;
       });
 

@@ -4,9 +4,9 @@
  */
 
 import dom from './dom.js';
-import appState, { isNonConclusiveResult } from './state.js';
+import appState, { isNonConclusiveResult, getItemMetrics } from './state.js';
 
-const SCORE_WEIGHTS = { A1: 100, A2: 85, A3: 70, A4: 55, A5: 40, A6: 25, A7: 10, A8: 5, NC: 0 };
+const SCORE_WEIGHTS = { A1: 100, A2: 85, A3: 70, A4: 55, A5: 40, A6: 25, A7: 10, A8: 5, C: 0, NC: 0 };
 const PROFILE_COLORS = {
   a: { fill: 'rgba(122, 21, 56, 0.18)', stroke: '#7a1538', bg: 'rgba(122, 21, 56, 0.78)' },
   b: { fill: 'rgba(23, 107, 91, 0.18)', stroke: '#176b5b', bg: 'rgba(23, 107, 91, 0.78)' }
@@ -18,17 +18,17 @@ function computeProfileMetrics(items) {
   const pendingCount = items.filter(isNonConclusiveResult).length;
   const completedItems = items.filter(item => !isNonConclusiveResult(item));
   const total = completedItems.length;
-  if (total === 0) return { total: 0, a1a2: 0, a1a2Pct: 0, avgScore: 0, internationalPct: 0, enfPct: 0, ncCount: 0, pendingCount };
+  if (total === 0) return { total: 0, a1a2: 0, a1a2Pct: 0, avgScore: 0, internationalPct: 0, topHalfPct: 0, cCount: 0, pendingCount };
 
   const a1a2 = completedItems.filter(i => i.classification.estrato === 'A1' || i.classification.estrato === 'A2').length;
+  const a1toA4 = completedItems.filter(i => ['A1', 'A2', 'A3', 'A4'].includes(i.classification.estrato)).length;
   const totalScore = completedItems.reduce((sum, i) => sum + (SCORE_WEIGHTS[i.classification.estrato] || 0), 0);
   const avgScore = Math.round(totalScore / total);
   const international = completedItems.filter(i => {
-    const idx = (i.indexers || []).map(x => x.toUpperCase());
-    return idx.includes('MEDLINE') || idx.includes('SCOPUS') || (i.jcr !== null && i.jcr > 0);
+    const { jif, jifPct, cs, csPct } = getItemMetrics(i);
+    return jif !== null || jifPct !== null || cs !== null || csPct !== null;
   }).length;
-  const enf = completedItems.filter(i => i.area === 'Enfermagem').length;
-  const nc = completedItems.filter(i => i.classification.estrato === 'NC').length;
+  const cOrNc = completedItems.filter(i => i.classification.estrato === 'C' || i.classification.estrato === 'NC').length;
 
   return {
     total,
@@ -36,8 +36,8 @@ function computeProfileMetrics(items) {
     a1a2Pct: Math.round((a1a2 / total) * 100),
     avgScore,
     internationalPct: Math.round((international / total) * 100),
-    enfPct: Math.round((enf / total) * 100),
-    ncCount: nc,
+    topHalfPct: Math.round((a1toA4 / total) * 100),
+    cCount: cOrNc,
     pendingCount
   };
 }
@@ -72,10 +72,10 @@ function renderComparisonKPIs(profiles) {
   const rows = [
     { label: 'Itens concluídos', keyA: mA.total, keyB: mB.total, suffix: ' artigos', higherIsBetter: true },
     { label: 'Produção Qualificada (A1+A2)', keyA: mA.a1a2Pct, keyB: mB.a1a2Pct, suffix: '%', higherIsBetter: true },
+    { label: 'Metade Superior (A1–A4)', keyA: mA.topHalfPct, keyB: mB.topHalfPct, suffix: '%', higherIsBetter: true },
     { label: 'Índice de Perfil (IPP)', keyA: mA.avgScore, keyB: mB.avgScore, suffix: '/100', higherIsBetter: true },
-    { label: 'Cobertura Internacional', keyA: mA.internationalPct, keyB: mB.internationalPct, suffix: '%', higherIsBetter: true },
-    { label: 'Área Enfermagem', keyA: mA.enfPct, keyB: mB.enfPct, suffix: '%', higherIsBetter: false },
-    { label: 'Não Classificados (NC)', keyA: mA.ncCount, keyB: mB.ncCount, suffix: '', higherIsBetter: false },
+    { label: 'Com CiteScore / JIF', keyA: mA.internationalPct, keyB: mB.internationalPct, suffix: '%', higherIsBetter: true },
+    { label: 'Estrato C / Sem Indicador', keyA: mA.cCount, keyB: mB.cCount, suffix: '', higherIsBetter: false },
     { label: 'Consultas pendentes', keyA: mA.pendingCount, keyB: mB.pendingCount, suffix: '', higherIsBetter: false }
   ];
 
@@ -129,11 +129,11 @@ function renderRadarChart(profiles) {
   appState.charts.radar = new Chart(ctx, {
     type: 'radar',
     data: {
-      labels: ['Produção Intelectual', 'Qualificada (A1+A2)', 'IPP interno', 'Cobertura Internacional', 'Área Enfermagem'],
+      labels: ['Produção Intelectual', 'Qualificada (A1+A2)', 'IPP interno', 'Com CiteScore/JIF', 'Metade Superior (A1–A4)'],
       datasets: [
         {
           label: nameA,
-          data: [normalize(mA.total, 30), mA.a1a2Pct, mA.avgScore, mA.internationalPct, mA.enfPct],
+          data: [normalize(mA.total, 30), mA.a1a2Pct, mA.avgScore, mA.internationalPct, mA.topHalfPct],
           backgroundColor: PROFILE_COLORS.a.fill,
           borderColor: PROFILE_COLORS.a.stroke,
           borderWidth: 2,
@@ -144,7 +144,7 @@ function renderRadarChart(profiles) {
         },
         {
           label: nameB,
-          data: [normalize(mB.total, 30), mB.a1a2Pct, mB.avgScore, mB.internationalPct, mB.enfPct],
+          data: [normalize(mB.total, 30), mB.a1a2Pct, mB.avgScore, mB.internationalPct, mB.topHalfPct],
           backgroundColor: PROFILE_COLORS.b.fill,
           borderColor: PROFILE_COLORS.b.stroke,
           borderWidth: 2,
@@ -220,10 +220,10 @@ function renderComparisonEstratoChart(profiles) {
   }
   const ctx = canvas.getContext('2d');
 
-  const estratos = ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8', 'NC'];
+  const estratos = ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8', 'C', 'NC'];
   const estratoColors = {
     A1: '#12584b', A2: '#176b5b', A3: '#2e725f', A4: '#4f685c', A5: '#765b50',
-    A6: '#8b4b45', A7: '#913247', A8: '#7a1538', NC: '#5f6261'
+    A6: '#8b4b45', A7: '#913247', A8: '#7a1538', C: '#6b5b3e', NC: '#5f6261'
   };
 
   const isDark = !document.body.classList.contains('light-theme');

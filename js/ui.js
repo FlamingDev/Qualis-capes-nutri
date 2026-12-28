@@ -8,7 +8,7 @@ import appState from './state.js';
 import { escapeHTML } from './utils.js';
 import { enrichAndClassify } from './enricher.js';
 import { addClassifiedItem } from './state.js';
-import { renderResultsTable, showTableSkeletons } from './table.js';
+import { renderResultsTable, showTableSkeletons } from './table.js?v=20261228-ppgn5';
 
 let activeModal = null;
 const INTRO_VISIT_KEY = 'qualis_intro_seen';

@@ -6,11 +6,11 @@
 
 import dom from './dom.js';
 import appState from './state.js';
-import { isNonConclusiveResult } from './state.js';
+import { isNonConclusiveResult, getItemMetrics } from './state.js';
 import { escapeHTML } from './utils.js';
 
 // Pesos internos usados exclusivamente no Índice de Perfil de Publicação (IPP).
-const SCORE_WEIGHTS = { A1: 100, A2: 85, A3: 70, A4: 55, A5: 40, A6: 25, A7: 10, A8: 5, NC: 0 };
+const SCORE_WEIGHTS = { A1: 100, A2: 85, A3: 70, A4: 55, A5: 40, A6: 25, A7: 10, A8: 5, C: 0, NC: 0 };
 
 // ─── UTILITÁRIOS INTERNOS ──────────────────────────────────────────
 
@@ -28,9 +28,10 @@ function isDarkTheme() {
  * @returns {string} Estrato correspondente
  */
 function getEstratoFromScore(score) {
-  let best = 'NC';
+  let best = 'C';
   let minDiff = Infinity;
   Object.entries(SCORE_WEIGHTS).forEach(([estrato, weight]) => {
+    if (estrato === 'NC') return;
     const diff = Math.abs(weight - score);
     if (diff < minDiff) {
       minDiff = diff;
@@ -157,28 +158,21 @@ export function updateAnalytics(items = appState.classifiedItems) {
   dom.kpiAvgScoreValue.textContent = `${avgScore} / 100`;
   dom.kpiAvgScoreSub.textContent = `${profileBand.label} · Estrato médio aproximado: ${avgEstrato}`;
 
-  // Não Classificados (NC)
-  const ncCount = items.filter(item => item.classification.estrato === 'NC').length;
-  dom.kpiNcCount.textContent = ncCount;
+  // Estrato C / Sem Indicador
+  const cCount = items.filter(item => item.classification.estrato === 'C' || item.classification.estrato === 'NC').length;
+  dom.kpiNcCount.textContent = cCount;
 
-  // Cobertura Internacional (Scopus + WoS + Medline)
+  // Cobertura com Indicador (CiteScore e/ou JIF)
   const internationalCount = items.filter(item => {
-    const indexers = (item.indexers || []).map(idx => idx.toUpperCase());
-    const hasJcr = item.jcr !== null && item.jcr > 0;
-    return indexers.includes('MEDLINE') || indexers.includes('SCOPUS') || hasJcr;
+    const { jif, jifPct, cs, csPct } = getItemMetrics(item);
+    return jif !== null || jifPct !== null || cs !== null || csPct !== null;
   }).length;
   const internationalPercent = total > 0 ? Math.round((internationalCount / total) * 100) : 0;
   dom.kpiInternationalCoverage.textContent = `${internationalPercent}%`;
 
-  // Distribuição por Área (Enfermagem vs Outras)
-  const enfCount = items.filter(item => item.area === 'Enfermagem').length;
-  const outrasCount = total - enfCount;
+  // Subtítulo do card de Produção Intelectual
   if (dom.kpiAreaDistribution) {
-    if (outrasCount === 0) {
-      dom.kpiAreaDistribution.textContent = `100% Enfermagem`;
-    } else {
-      dom.kpiAreaDistribution.textContent = `${enfCount} Enfermagem · ${outrasCount} Outras Áreas`;
-    }
+    dom.kpiAreaDistribution.textContent = `${internationalCount} com JIF/CiteScore · ${cCount} estrato C`;
   }
 
   // ─── DADOS PARA GRÁFICOS ─────────────────────────────────────
@@ -191,7 +185,7 @@ export function updateAnalytics(items = appState.classifiedItems) {
   renderPublicationsYearChart(yearEstratoCounts);
   renderQualisEvolutionChart(yearAvgScores);
   renderTopJournals(items);
-  renderCurriculumInsights(items, avgScore, avgEstrato, qualifiedPercent, internationalPercent, ncCount, pendingCount);
+  renderCurriculumInsights(items, avgScore, avgEstrato, qualifiedPercent, internationalPercent, cCount, pendingCount);
 }
 
 // ─── PROCESSAMENTO DE DADOS ────────────────────────────────────────
@@ -202,32 +196,34 @@ export function updateAnalytics(items = appState.classifiedItems) {
  * @returns {{ qualisCounts: Object, indexerCounts: Object, yearCounts: Object, yearAvgScores: Object }}
  */
 function processChartData(items) {
-  const qualisCounts = { A1: 0, A2: 0, A3: 0, A4: 0, A5: 0, A6: 0, A7: 0, A8: 0, NC: 0 };
+  const qualisCounts = { A1: 0, A2: 0, A3: 0, A4: 0, A5: 0, A6: 0, A7: 0, A8: 0, C: 0, NC: 0 };
   const indexerCounts = {
-    'SciELO': 0, 'Medline': 0, 'Scopus': 0, 'JCR (WoS)': 0, 'Latindex': 0,
-    'RIC/CUIDEN': 0, 'LILACS': 0, 'BDENF': 0, 'CINAHL': 0, 'RevEnf': 0
+    'Ambos (CiteScore + JIF)': 0,
+    'Só CiteScore (Scopus)': 0,
+    'Só JIF (JCR)': 0,
+    'Sem Indicador (Estrato C)': 0
   };
   const yearCounts = {};
   const yearScores = {};
   const yearEstratoCounts = {};
 
   items.forEach(item => {
-    // Qualis
     const estrato = item.classification.estrato || 'NC';
     qualisCounts[estrato] !== undefined ? qualisCounts[estrato]++ : qualisCounts.NC++;
 
-    // Indexadores
-    const indexers = (item.indexers || []).map(idx => idx.toUpperCase());
-    if (indexers.includes('SCIELO')) indexerCounts['SciELO']++;
-    if (indexers.includes('MEDLINE')) indexerCounts['Medline']++;
-    if (indexers.includes('SCOPUS')) indexerCounts['Scopus']++;
-    if (item.jcr !== null && item.jcr > 0) indexerCounts['JCR (WoS)']++;
-    if (indexers.includes('LATINDEX')) indexerCounts['Latindex']++;
-    if (indexers.includes('CUIDEN') || indexers.includes('RIC/CUIDEN') || indexers.includes('RIC')) indexerCounts['RIC/CUIDEN']++;
-    if (indexers.includes('LILACS')) indexerCounts['LILACS']++;
-    if (indexers.includes('BDENF')) indexerCounts['BDENF']++;
-    if (indexers.includes('CINAHL')) indexerCounts['CINAHL']++;
-    if (indexers.includes('REVENF')) indexerCounts['RevEnf']++;
+    // Cobertura por fonte de indicador (Nutrição)
+    const { jif, jifPct, cs, csPct } = getItemMetrics(item);
+    const hasCs = cs !== null || csPct !== null;
+    const hasJif = jif !== null || jifPct !== null;
+    if (hasCs && hasJif) {
+      indexerCounts['Ambos (CiteScore + JIF)']++;
+    } else if (hasCs) {
+      indexerCounts['Só CiteScore (Scopus)']++;
+    } else if (hasJif) {
+      indexerCounts['Só JIF (JCR)']++;
+    } else {
+      indexerCounts['Sem Indicador (Estrato C)']++;
+    }
 
     // Agrupamento por ano
     if (item.year) {
@@ -237,7 +233,7 @@ function processChartData(items) {
       yearScores[yr] = (yearScores[yr] || 0) + score;
 
       if (!yearEstratoCounts[yr]) {
-        yearEstratoCounts[yr] = { A1: 0, A2: 0, A3: 0, A4: 0, A5: 0, A6: 0, A7: 0, A8: 0, NC: 0 };
+        yearEstratoCounts[yr] = { A1: 0, A2: 0, A3: 0, A4: 0, A5: 0, A6: 0, A7: 0, A8: 0, C: 0, NC: 0 };
       }
       if (yearEstratoCounts[yr][estrato] !== undefined) {
         yearEstratoCounts[yr][estrato]++;
@@ -292,7 +288,7 @@ function renderQualisChart(counts) {
   const theme = getChartThemeConfig();
   const colorMapping = {
     A1: '#12584b', A2: '#176b5b', A3: '#2e725f', A4: '#4f685c',
-    A5: '#765b50', A6: '#8b4b45', A7: '#913247', A8: '#7a1538', NC: '#5f6261'
+    A5: '#765b50', A6: '#8b4b45', A7: '#913247', A8: '#7a1538', C: '#6b5b3e', NC: '#5f6261'
   };
 
   const labels = [];
@@ -349,16 +345,10 @@ function renderIndexersChart(counts) {
 
   const theme = getChartThemeConfig();
   const indexerColors = {
-    'SciELO': { bg: 'rgba(145, 50, 71, 0.88)', hover: '#913247' },
-    'Medline': { bg: 'rgba(76, 111, 101, 0.88)', hover: '#4c6f65' },
-    'Scopus': { bg: 'rgba(197, 139, 42, 0.88)', hover: '#c58b2a' },
-    'JCR (WoS)': { bg: 'rgba(122, 21, 56, 0.88)', hover: '#7a1538' },
-    'Latindex': { bg: 'rgba(23, 107, 91, 0.88)', hover: '#176b5b' },
-    'RIC/CUIDEN': { bg: 'rgba(118, 91, 80, 0.88)', hover: '#765b50' },
-    'LILACS': { bg: 'rgba(111, 195, 174, 0.88)', hover: '#6fc3ae' },
-    'BDENF': { bg: 'rgba(46, 114, 95, 0.88)', hover: '#2e725f' },
-    'CINAHL': { bg: 'rgba(139, 75, 69, 0.88)', hover: '#8b4b45' },
-    'RevEnf': { bg: 'rgba(95, 98, 97, 0.88)', hover: '#5f6261' }
+    'Ambos (CiteScore + JIF)': { bg: 'rgba(18, 88, 75, 0.88)', hover: '#12584b' },
+    'Só CiteScore (Scopus)': { bg: 'rgba(197, 139, 42, 0.88)', hover: '#c58b2a' },
+    'Só JIF (JCR)': { bg: 'rgba(122, 21, 56, 0.88)', hover: '#7a1538' },
+    'Sem Indicador (Estrato C)': { bg: 'rgba(107, 91, 62, 0.88)', hover: '#6b5b3e' }
   };
 
   const labels = [];
@@ -424,12 +414,12 @@ function renderPublicationsYearChart(yearEstratoCounts) {
   const theme = getChartThemeConfig();
   const colorMapping = {
     A1: '#12584b', A2: '#176b5b', A3: '#2e725f', A4: '#4f685c',
-    A5: '#765b50', A6: '#8b4b45', A7: '#913247', A8: '#7a1538', NC: '#5f6261'
+    A5: '#765b50', A6: '#8b4b45', A7: '#913247', A8: '#7a1538', C: '#6b5b3e', NC: '#5f6261'
   };
 
   const datasets = [];
-  // Stacked order: NC at the bottom, A1 at the top
-  const estratos = ['NC', 'A8', 'A7', 'A6', 'A5', 'A4', 'A3', 'A2', 'A1'];
+  // Stacked order: NC/C at the bottom, A1 at the top
+  const estratos = ['NC', 'C', 'A8', 'A7', 'A6', 'A5', 'A4', 'A3', 'A2', 'A1'];
   
   estratos.forEach(estrato => {
     const estratoData = sortedYears.map(yr => yearEstratoCounts[yr][estrato] || 0);
@@ -660,20 +650,20 @@ function renderCurriculumInsights(items, avgScore, avgEstrato, qualifiedPercent,
     insights.push({ icon: 'alert-triangle', text: `<strong>Atenção à Qualidade:</strong> Nenhuma publicação identificada nos estratos mais altos (A1 ou A2) do Qualis.` });
   }
 
-  // Insight 2: Cobertura Internacional
+  // Insight 2: Cobertura em Bases com Indicador (Scopus / JCR)
   if (internationalPercent >= 60) {
-    insights.push({ icon: 'globe', text: `<strong>Alta Visibilidade Internacional:</strong> ${internationalPercent}% dos artigos estão indexados em bases globais (Scopus, WoS ou Medline).` });
+    insights.push({ icon: 'globe', text: `<strong>Alta Cobertura Bibliométrica:</strong> ${internationalPercent}% dos artigos estão em periódicos com CiteScore (Scopus) e/ou JIF (JCR).` });
   } else if (internationalPercent >= 30) {
-    insights.push({ icon: 'info', text: `<strong>Inserção Internacional:</strong> ${internationalPercent}% dos periódicos possuem indexação em bases internacionais de referência.` });
+    insights.push({ icon: 'info', text: `<strong>Cobertura Bibliométrica:</strong> ${internationalPercent}% das publicações possuem CiteScore ou JIF ativo.` });
   } else {
-    insights.push({ icon: 'trending-down', text: `<strong>Baixa Inserção Global:</strong> Apenas ${internationalPercent}% dos artigos têm indexação internacional relevante.` });
+    insights.push({ icon: 'trending-down', text: `<strong>Baixa Cobertura em Scopus/JCR:</strong> Apenas ${internationalPercent}% dos itens possuem CiteScore ou JIF.` });
   }
 
-  // Insight 3: Não Classificados
+  // Insight 3: Estrato C / Sem Indicador
   if (ncCount > 0) {
-    insights.push({ icon: 'help-circle', text: `<strong>Pendências de Classificação:</strong> Há <strong>${ncCount} periódico(s) não classificado(s) (NC)</strong>. Verifique possíveis abreviações no Lattes.` });
+    insights.push({ icon: 'help-circle', text: `<strong>Periódicos sem JIF/CiteScore:</strong> Há <strong>${ncCount} item(ns) no estrato C (ou NC)</strong> por ausência de CiteScore e JIF.` });
   } else {
-    insights.push({ icon: 'check-circle-2', text: `<strong>Dados Coerentes:</strong> 100% dos periódicos analisados estão classificados no Qualis CAPES.` });
+    insights.push({ icon: 'check-circle-2', text: `<strong>Cobertura Total:</strong> 100% dos periódicos analisados possuem CiteScore e/ou JIF (estratos A1 a A8).` });
   }
 
   // Insight 4: índice interno, sem equivalência com notas oficiais da CAPES.
@@ -720,16 +710,16 @@ function renderCurriculumInsights(items, avgScore, avgEstrato, qualifiedPercent,
     });
   }
 
-  // Insight 6: Potencial de upgrade de artigos A4/A5 para MEDLINE/SciELO
+  // Insight 6: Potencial de upgrade por percentil (Nutrição 2025–2028)
   const upgradeableItems = items.filter(item => {
     const estrato = item.classification.estrato;
-    return ['A4', 'A5', 'A6', 'A7', 'A8'].includes(estrato);
+    return ['A5', 'A6', 'A7', 'A8', 'C'].includes(estrato);
   });
 
   if (upgradeableItems.length > 0) {
     insights.push({
       icon: 'sparkles',
-      text: `<strong>Oportunidade de Upgrade:</strong> Há <strong>${upgradeableItems.length} artigos</strong> classificados entre A4 e A8. Priorizar submissões em periódicos indexados na <strong>SciELO</strong> ou <strong>MEDLINE</strong> pode elevar a classificação de trabalhos futuros para estratos mais altos (mínimo A4 e A3).`
+      text: `<strong>Oportunidade de Upgrade:</strong> Há <strong>${upgradeableItems.length} publicação(ões)</strong> nos estratos A5 a C (percentil &lt; 50% ou sem indicador). Priorizar periódicos com <strong>percentil &ge; 75% (A2/A1)</strong> no CiteScore ou JIF eleva significativamente o perfil da produção.`
     });
   }
 

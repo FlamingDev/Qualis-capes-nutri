@@ -4,23 +4,29 @@ from pydantic import BaseModel, Field
 class ClassificationResult(BaseModel):
     estrato: str
     justification: str
+    selected_metric: str | None = None
+    winning_percentile: float | None = None
+    interval_label: str | None = None
     all_candidates: list[dict] = Field(default_factory=list)
 
 
 class ClassifyResponse(BaseModel):
     issn: str
+    eissn: str | None = None
     title: str
-    area: str
+    area: str = "Nutrição"
+    jif: float | None = None
+    jif_percentile: float | None = None
+    citescore: float | None = None
+    citescore_percentile: float | None = None
+    max_percentile: float | None = None
+    # Campos espelhados para compatibilidade com módulos existentes do frontend
     jcr: float | None = None
     citeScore: float | None = None
     indexers: list[str] = Field(default_factory=list)
-    metrics: dict = Field(default_factory=dict)
     classification: ClassificationResult
     data_status: str = "complete"
     warnings: list[dict] = Field(default_factory=list)
-    scieloUpdatedAt: str | None = None
-    lilacsUpdatedAt: str | None = None
-    latindexUpdatedAt: str | None = None
     jcr_source: str | None = None
     citescore_source: str | None = None
 
@@ -36,13 +42,13 @@ class BatchSearchRequest(BaseModel):
 class DbSummaryItem(BaseModel):
     issn: str
     title: str
-    area: str
+    area: str = "Nutrição"
 
 
 class SearchResult(BaseModel):
     issn: str
     title: str
-    area: str
+    area: str = "Nutrição"
     source: str
 
 
@@ -56,7 +62,7 @@ class MatchResult(BaseModel):
     issn: str | None
     confidence: str  # "high" | "review" | "none"
     score: float
-    stage: str  # "alias" | "exact" | "issn-extracted" | "containment" | "jaccard" | "none"
+    stage: str  # "alias" | "exact" | "issn-extracted" | "containment" | "jaccard" | "crossref" | "none"
     candidates: list[MatchCandidate] = Field(default_factory=list)
 
 

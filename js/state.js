@@ -3,7 +3,22 @@
  * Responsável por gerenciar os dados classificados e o resumo do banco de dados.
  */
 
-const ESTRATO_WEIGHTS = { A1: 100, A2: 85, A3: 70, A4: 55, A5: 40, A6: 25, A7: 10, A8: 5, NC: 0 };
+const ESTRATO_WEIGHTS = { A1: 100, A2: 85, A3: 70, A4: 55, A5: 40, A6: 25, A7: 10, A8: 5, C: 0, NC: 0 };
+
+/**
+ * Extrai de forma normalizada as métricas de Nutrição (JIF, CiteScore e percentis) de um item.
+ */
+export function getItemMetrics(item) {
+  const jif = typeof item?.jif === 'number' ? item.jif : (typeof item?.jcr === 'number' ? item.jcr : null);
+  const jifPct = typeof item?.jif_percentile === 'number' ? item.jif_percentile : null;
+  const cs = typeof item?.citescore === 'number' ? item.citescore : (typeof item?.citeScore === 'number' ? item.citeScore : null);
+  const csPct = typeof item?.citescore_percentile === 'number' ? item.citescore_percentile : null;
+  const pcts = [jifPct, csPct].filter(v => v !== null);
+  const maxPct = typeof item?.max_percentile === 'number'
+    ? item.max_percentile
+    : (pcts.length > 0 ? Math.max(...pcts) : null);
+  return { jif, jifPct, cs, csPct, maxPct };
+}
 
 export function isTechnicalError(item) {
   return item?.data_status === 'error';
@@ -40,18 +55,18 @@ const appState = {
 export function computeRelevanceScore(item) {
   const estrato = item.classification?.estrato || 'NC';
   const base = ESTRATO_WEIGHTS[estrato] ?? 0;
-  const jcr = typeof item.jcr === 'number' ? item.jcr : 0;
-  const citeScore = typeof item.citeScore === 'number' ? item.citeScore : 0;
-  const indexerCount = Array.isArray(item.indexers) ? item.indexers.length : 0;
-  const cuiden = (item.metrics && typeof item.metrics.cuiden === 'number') ? item.metrics.cuiden : 0;
+  const { jif, cs, maxPct } = getItemMetrics(item);
+  const pctScore = maxPct ?? 0;
+  const jifScore = jif ?? 0;
+  const csScore = cs ?? 0;
 
-  return base * 10000 + jcr * 100 + citeScore * 100 + indexerCount * 10 + cuiden;
+  return base * 100000 + pctScore * 1000 + csScore * 10 + jifScore * 10;
 }
 
 /**
  * Ordena itens classificados conforme o critério selecionado.
  * @param {Object[]} items Itens a ordenar
- * @param {string} sortVal Critério ('recent' | 'relevance' | 'estrato' | 'jcr' | 'citescore' | 'indexers')
+ * @param {string} sortVal Critério ('recent' | 'relevance' | 'estrato' | 'percentile' | 'jcr' | 'citescore')
  * @returns {Object[]} Cópia ordenada
  */
 export function sortItems(items, sortVal = 'recent') {
@@ -63,19 +78,20 @@ export function sortItems(items, sortVal = 'recent') {
       break;
     case 'estrato':
       sorted.sort((a, b) => {
-        const diff = (ESTRATO_WEIGHTS[b.classification?.estrato] ?? 0)
-          - (ESTRATO_WEIGHTS[a.classification?.estrato] ?? 0);
+        const rankOrder = { A1: 9, A2: 8, A3: 7, A4: 6, A5: 5, A6: 4, A7: 3, A8: 2, C: 1, NC: 0 };
+        const diff = (rankOrder[b.classification?.estrato] ?? 0)
+          - (rankOrder[a.classification?.estrato] ?? 0);
         return diff !== 0 ? diff : computeRelevanceScore(b) - computeRelevanceScore(a);
       });
       break;
+    case 'percentile':
+      sorted.sort((a, b) => (getItemMetrics(b).maxPct ?? -1) - (getItemMetrics(a).maxPct ?? -1));
+      break;
     case 'jcr':
-      sorted.sort((a, b) => (b.jcr ?? -1) - (a.jcr ?? -1));
+      sorted.sort((a, b) => (getItemMetrics(b).jif ?? -1) - (getItemMetrics(a).jif ?? -1));
       break;
     case 'citescore':
-      sorted.sort((a, b) => (b.citeScore ?? -1) - (a.citeScore ?? -1));
-      break;
-    case 'indexers':
-      sorted.sort((a, b) => (b.indexers?.length ?? 0) - (a.indexers?.length ?? 0));
+      sorted.sort((a, b) => (getItemMetrics(b).cs ?? -1) - (getItemMetrics(a).cs ?? -1));
       break;
     default:
       break;

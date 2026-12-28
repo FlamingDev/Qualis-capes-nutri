@@ -62,13 +62,18 @@ export async function analyzeOrcid(orcid, yearFrom = null, yearTo = null) {
 export function createTechnicalErrorResult(rawIssn, message = 'Não foi possível concluir a consulta.') {
   return {
     issn: normalizeISSN(rawIssn) || rawIssn || 'N/A',
+    eissn: null,
     title: 'Consulta não concluída',
-    area: 'Outras Áreas',
+    area: 'Nutrição',
+    jif: null,
+    jif_percentile: null,
+    citescore: null,
+    citescore_percentile: null,
+    max_percentile: null,
     jcr: null,
     citeScore: null,
     indexers: [],
-    metrics: { cuiden: null },
-    classification: { estrato: 'NC', justification: `Falha técnica: ${message}`, all_candidates: [] },
+    classification: { estrato: 'NC', justification: `Falha técnica: ${message}`, selected_metric: 'none', all_candidates: [] },
     data_status: 'error',
     warnings: [{ source: 'Servidor', code: 'error', message }]
   };
@@ -79,13 +84,18 @@ export async function enrichAndClassify(rawIssn) {
   if (!normalized) {
     return {
       issn: rawIssn || 'N/A',
+      eissn: null,
       title: 'ISSN inválido',
-      area: 'Outras Áreas',
+      area: 'Nutrição',
+      jif: null,
+      jif_percentile: null,
+      citescore: null,
+      citescore_percentile: null,
+      max_percentile: null,
       jcr: null,
       citeScore: null,
       indexers: [],
-      metrics: { cuiden: null },
-      classification: { estrato: 'NC', justification: 'ISSN em formato inválido.', all_candidates: [] },
+      classification: { estrato: 'NC', justification: 'ISSN em formato inválido.', selected_metric: 'none', all_candidates: [] },
       data_status: 'invalid',
       warnings: []
     };
@@ -122,13 +132,18 @@ export async function classifyBatch(rawIssns) {
     .forEach(entry => {
       results[entry.index] = {
         issn: entry.raw || 'N/A',
-        title: 'ISSN invalido',
-        area: 'Outras Areas',
+        eissn: null,
+        title: 'ISSN inválido',
+        area: 'Nutrição',
+        jif: null,
+        jif_percentile: null,
+        citescore: null,
+        citescore_percentile: null,
+        max_percentile: null,
         jcr: null,
         citeScore: null,
         indexers: [],
-        metrics: { cuiden: null },
-        classification: { estrato: 'NC', justification: 'ISSN em formato inválido.', all_candidates: [] },
+        classification: { estrato: 'NC', justification: 'ISSN em formato inválido.', selected_metric: 'none', all_candidates: [] },
         data_status: 'invalid',
         warnings: []
       };
@@ -151,13 +166,18 @@ export async function classifyBatch(rawIssns) {
       chunk.forEach((entry, j) => {
         results[entry.index] = classified[j] || {
           issn: entry.normalized,
+          eissn: null,
           title: 'Consulta não concluída',
-          area: 'Outras Areas',
+          area: 'Nutrição',
+          jif: null,
+          jif_percentile: null,
+          citescore: null,
+          citescore_percentile: null,
+          max_percentile: null,
           jcr: null,
           citeScore: null,
           indexers: [],
-          metrics: { cuiden: null },
-          classification: { estrato: 'NC', justification: 'Resposta ausente no lote.', all_candidates: [] },
+          classification: { estrato: 'NC', justification: 'Resposta ausente no lote.', selected_metric: 'none', all_candidates: [] },
           data_status: 'error',
           warnings: [{ source: 'Servidor', code: 'error', message: 'Resposta ausente no lote.' }]
         };

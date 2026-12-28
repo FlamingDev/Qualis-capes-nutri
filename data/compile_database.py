@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 SCOPUS_CATALOG_PATH = os.path.join(DATA_DIR, "journals_scopus.xlsx")
+SUCUPIRA_CATALOG_PATH = os.path.join(DATA_DIR, "classificacao.xlsx")
 OUTPUT_PATH = os.path.join(DATA_DIR, "journals.json")
 
 
@@ -140,6 +141,7 @@ def load_scopus_catalog(filepath: str) -> dict:
         "by_exact_title": {},
         "by_norm_title": {},
         "by_issn": {},
+        "base_records": [],
     }
     if not os.path.exists(filepath):
         logger.warning(f"Catálogo Scopus não encontrado em: {filepath}")
@@ -166,6 +168,17 @@ def load_scopus_catalog(filepath: str) -> dict:
             catalog["by_norm_title"].setdefault(norm_key, []).append(entry)
 
         if primary:
+            catalog["base_records"].append({
+                "title": title,
+                "issn": issn,
+                "eissn": eissn,
+                "jif": None,
+                "jif_percentile": None,
+                "jif_category": None,
+                "citescore": None,
+                "citescore_percentile": None,
+                "citescore_category": None,
+            })
             for code in (issn, eissn):
                 if code:
                     prev = catalog["by_issn"].get(code)
@@ -230,6 +243,63 @@ def load_scopus_catalog(filepath: str) -> dict:
 
     wb.close()
     return catalog
+
+
+def load_sucupira_catalog(filepath: str, scopus_catalog: dict) -> list[dict]:
+    """Carrega títulos e ISSNs do classificacao.xlsx (Sucupira) para cobrir periódicos nacionais/regionais."""
+    if not os.path.exists(filepath):
+        logger.warning(f"Catálogo Sucupira não encontrado em: {filepath}")
+        return []
+
+    logger.info(f"Carregando catálogo Sucupira ({os.path.basename(filepath)})...")
+    wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    # Planilhas exportadas da Sucupira (Apache POI) vêm com <dimension ref="A1:A1"/>
+    ws.reset_dimensions()
+    rows = ws.iter_rows(values_only=True)
+    headers = [str(h).strip().upper() if h is not None else "" for h in next(rows, [])]
+
+    idx_issn = next((i for i, h in enumerate(headers) if h == "ISSN"), 0)
+    idx_title = next((i for i, h in enumerate(headers) if h in {"TÍTULO", "TITULO", "TITLE"}), 1)
+
+    seen_issns: dict[str, str] = {}
+    for row in rows:
+        if not row or len(row) <= max(idx_issn, idx_title):
+            continue
+        issn = normalize_issn(row[idx_issn])
+        if not issn:
+            continue
+        title = str(row[idx_title]).strip() if row[idx_title] is not None else ""
+        if not title:
+            continue
+        if issn not in seen_issns or len(title) > len(seen_issns[issn]):
+            seen_issns[issn] = title
+
+    wb.close()
+
+    records = []
+    for code, title in seen_issns.items():
+        # Se o código já pertence como e-ISSN a um registro Scopus conhecido, preserva o vínculo
+        cat_entry = scopus_catalog["by_issn"].get(code)
+        if cat_entry:
+            p_issn, e_issn = cat_entry["issn"], cat_entry["eissn"]
+        else:
+            p_issn, e_issn = code, None
+
+        records.append({
+            "title": title,
+            "issn": p_issn,
+            "eissn": e_issn,
+            "jif": None,
+            "jif_percentile": None,
+            "jif_category": None,
+            "citescore": None,
+            "citescore_percentile": None,
+            "citescore_category": None,
+        })
+
+    logger.info(f"  Sucupira: {len(records)} ISSNs únicos indexados.")
+    return records
 
 
 def resolve_issn_from_catalog(title: str, publisher: str | None, catalog: dict) -> tuple[str | None, str | None]:
@@ -566,9 +636,10 @@ def discover_files(patterns: list[str]) -> list[str]:
 
 
 def compile_database():
-    logger.info("Iniciando compilação da base de periódicos (JIF + CiteScore)...")
+    logger.info("Iniciando compilação da base de periódicos (Catálogo Completo + JIF + CiteScore)...")
 
     scopus_catalog = load_scopus_catalog(SCOPUS_CATALOG_PATH)
+    sucupira_records = load_sucupira_catalog(SUCUPIRA_CATALOG_PATH, scopus_catalog)
 
     jif_files = discover_files(["jif_*.xlsx", "jcr_*.xlsx"])
     citescore_files = discover_files(["citescore*.xlsx"])
@@ -578,7 +649,8 @@ def compile_database():
     if not citescore_files:
         logger.warning("Nenhum arquivo XLSX de CiteScore encontrado em data/ (padrão: citescore*.xlsx).")
 
-    all_records: list[dict] = []
+    # Base inicial: todos os periódicos do catálogo Scopus + Sucupira
+    all_records: list[dict] = list(scopus_catalog["base_records"]) + sucupira_records
     jif_title_map: dict[str, tuple[str | None, str | None]] = {}
 
     for jif_path in jif_files:
@@ -610,9 +682,14 @@ def compile_database():
         if j["citescore_percentile"] is None and j["jif_percentile"] is not None
     )
 
+    no_metric = sum(
+        1 for j in journals.values()
+        if j["citescore_percentile"] is None and j["jif_percentile"] is None
+    )
+
     logger.info(
         f"Cruzamento concluído: {len(journals)} periódicos únicos "
-        f"(Ambos: {both_count} | Só CiteScore: {cs_only} | Só JIF: {jif_only})."
+        f"(Ambos: {both_count} | Só CiteScore local: {cs_only} | Só JIF local: {jif_only} | Catálogo sem métrica local: {no_metric})."
     )
 
     output_data = dict(sorted(journals.items(), key=lambda kv: (kv[1]["title"] or "").lower()))
@@ -624,11 +701,13 @@ def compile_database():
             "jif_files": [os.path.basename(p) for p in jif_files],
             "citescore_files": [os.path.basename(p) for p in citescore_files],
             "scopus_catalog": os.path.basename(SCOPUS_CATALOG_PATH) if os.path.exists(SCOPUS_CATALOG_PATH) else None,
+            "sucupira_catalog": os.path.basename(SUCUPIRA_CATALOG_PATH) if os.path.exists(SUCUPIRA_CATALOG_PATH) else None,
         },
         "stats": {
             "both_metrics": both_count,
             "citescore_only": cs_only,
             "jif_only": jif_only,
+            "catalog_without_local_metrics": no_metric,
             "unresolved_citescore_titles": unresolved_all,
         },
         "eissn_index": eissn_index,

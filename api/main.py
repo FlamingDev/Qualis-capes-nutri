@@ -61,7 +61,6 @@ async def lifespan(app: FastAPI):
     logger.info(f"Base carregada: {db_size} periodicos")
     logger.info(f"ELSEVIER_API_KEY configurada: {api_key_set}")
     logger.info(f"Servidor iniciado. Docs em /docs")
-    asyncio.create_task(enricher.run_latindex_canary(_http_client))
     yield
     if _http_client:
         await _http_client.aclose()
@@ -159,15 +158,23 @@ def get_http_client() -> httpx.AsyncClient:
 def _technical_result(issn: str, message: str) -> dict:
     return {
         "issn": issn,
+        "eissn": None,
         "title": "Consulta não concluída",
-        "area": "Outras Áreas",
+        "area": "Nutrição",
+        "jif": None,
+        "jif_percentile": None,
+        "citescore": None,
+        "citescore_percentile": None,
+        "max_percentile": None,
         "jcr": None,
         "citeScore": None,
         "indexers": [],
-        "metrics": {"cuiden": None},
         "classification": {
             "estrato": "NC",
             "justification": message,
+            "selected_metric": "none",
+            "winning_percentile": None,
+            "interval_label": None,
             "all_candidates": [],
         },
         "data_status": "error",
@@ -199,7 +206,10 @@ async def api_status():
     has_key = bool(os.environ.get("ELSEVIER_API_KEY"))
     meta = enricher.get_database_meta()
     total = len(db)
-    with_cs = sum(1 for r in db.values() if isinstance(r.get("citeScore"), (int, float)))
+    with_cs = sum(
+        1 for r in db.values()
+        if isinstance(r.get("citescore") if r.get("citescore") is not None else r.get("citeScore"), (int, float))
+    )
     pct = round(with_cs / total * 100, 1) if total > 0 else 0
     return {
         "status": "ok",
@@ -277,66 +287,16 @@ async def api_classify_batch(body: BatchClassifyRequest, request: Request):
     return {"results": results, "count": len(results)}
 
 
-LILACS_API_PRIMARY = "https://fi-admin-api.bvsalud.org/api/title/search/"
-LILACS_API_FALLBACK = "https://lilacs.bvsalud.org/wp-json/test/v1/bvs/journals/search"
-
-
-def _parse_lilacs_docs(raw_data: dict) -> list:
-    dia = raw_data.get("diaServerResponse") or raw_data.get("data", {}).get("diaServerResponse", [{}])
-    return (dia[0] if isinstance(dia, list) else {}).get("response", {}).get("docs", [])
-
-
-async def _fetch_lilacs_search(q: str, client: httpx.AsyncClient) -> tuple[list, bool]:
-    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.5"}
-    for url_template in [LILACS_API_PRIMARY, LILACS_API_FALLBACK]:
-        try:
-            resp = await client.get(
-                url_template,
-                params={"q": q},
-                headers=headers, timeout=10,
-            )
-            if resp.status_code == 200:
-                docs = _parse_lilacs_docs(resp.json())
-                return docs, True
-        except Exception:
-            continue
-    return [], False
-
-
 @router_v1.get("/search")
 async def api_search(q: str = "", request: Request = None):
     if not q or len(q.strip()) < 2:
         raise HTTPException(status_code=400, detail="Termo de busca deve ter pelo menos 2 caracteres")
+    ip = "unknown"
     if request:
         ip = _get_client_ip(request)
         if not _check_rate_limit(f"search:{ip}", max_requests=30, window_seconds=60):
             raise HTTPException(status_code=429, detail="Limite de buscas excedido. Tente novamente em 1 minuto.")
     results = enricher.search_by_name(q)
-
-    cb = cache.circuit_lilacs
-    if cb.allow_request():
-        docs, success = await _fetch_lilacs_search(q, get_http_client())
-        if success:
-            cb.record_success()
-            bvs_results = []
-            for doc in docs:
-                issn_list = doc.get("issn", [])
-                if issn_list:
-                    bvs_results.append({
-                        "issn": issn_list[0],
-                        "title": doc.get("title", ""),
-                        "area": "Enfermagem" if any("BDENF" in db.upper() for db in doc.get("indexed_database", [])) else "Outras Áreas",
-                        "source": "lilacs",
-                    })
-
-            seen = set(r["issn"] for r in results)
-            for br in bvs_results:
-                if br["issn"] not in seen:
-                    results.append(br)
-                    seen.add(br["issn"])
-        else:
-            cb.record_failure()
-
     audit_logger.info(f"search|ip={ip}|q={q[:80]}|results={len(results)}")
     return {"results": results, "count": len(results)}
 
@@ -538,3 +498,18 @@ async def serve_index():
 @app.get("/logo.svg", include_in_schema=False)
 async def serve_logo():
     return FileResponse(os.path.join(PROJECT_ROOT, "logo.svg"), media_type="image/svg+xml")
+
+
+@app.get("/logo.png", include_in_schema=False)
+async def serve_logo_png():
+    return FileResponse(os.path.join(PROJECT_ROOT, "logo.png"), media_type="image/png")
+
+
+@app.get("/favicon.png", include_in_schema=False)
+async def serve_favicon_png():
+    return FileResponse(os.path.join(PROJECT_ROOT, "favicon.png"), media_type="image/png")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def serve_favicon_ico():
+    return FileResponse(os.path.join(PROJECT_ROOT, "favicon.ico"), media_type="image/x-icon")
